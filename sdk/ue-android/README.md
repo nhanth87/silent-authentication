@@ -13,46 +13,50 @@ an optional app-supplied MSISDN; nulls are omitted. No authentication logic.
 ## Build a bank login app, step by step
 
 This guide builds the login of a bank app on Android with **Flutter** for the screens and this SDK
-(Java) underneath, through a small Kotlin bridge. It covers Number Verification and SIM Swap, what
-happens when the silent login fails (OTP), and how the phone confirms a sign-in on a computer (QR).
-Every file below was compiled into an APK with Flutter 3 and the SDK jar. The backend calls were run
-end to end against the packaged Restlink servers. A native app (Kotlin/Compose) uses the same
-bridge class and calls it directly instead of through the channel.
+(Java) underneath, through a small Kotlin bridge. The SDK's `SilentLogin` runs the **SIM-based** login
+(v2, a GSMA TS.43 token the bank presents) **first** and falls back to the **network-based** login (v1,
+the silent `/authorize` over mobile data) by itself. The bank backend runs Number Verification and SIM
+Swap and answers `loginSuccess` true or false. The guide also covers what happens when both fail (OTP)
+and how the phone confirms a sign-in on a computer (QR). Every file below was compiled into an APK with
+Flutter 3 and the SDK jar. The backend side, including v2 first and its fallback to v1, was run end to
+end against the packaged Restlink servers.
 
 ```
- Flutter screen ──► bank backend ──► Restlink gateway (operator) ──► HLR/HSS
-   │ 1 tap            /api/login/start   builds the authorization URL (PKCE, state)
-   │ 2 SDK  ─────────────────────────►  /authorize over MOBILE DATA (the line is recognised)
-   │ 3 code+state ──► /api/login/complete
-   │                    ├─ /number-verification/v2/verify   true / false
-   │                    └─ /sim-swap/v2/check                true / false
-   │ 4 ◄── {"loginSuccess":true,"session":…} or {"loginSuccess":false,"next":"OTP"}
-   └ 5 false ─► OTP screen      (computer sign-in: the phone scans the QR and confirms)
+ app ─ tap ─► SDK SilentLogin                                        bank backend
+   v2  token source (operator) ── TS.43 token ──► POST /api/login/operator-token
+                                                    JWT bearer sub=operatortoken:… → /verify → /sim-swap
+       ◄── {"loginSuccess":true|false,…}   or {"tokenUnusable":true} ─► v1 below
+   v1  POST /api/login/start ─► authorization URL ─► /authorize over MOBILE DATA (prompt=none)
+       redirect to redirect_uri caught ─► code + state ─► POST /api/login/complete
+                                                    code → token → /verify → /sim-swap
+       ◄── {"loginSuccess":true,"session":…}  or  {"loginSuccess":false,"next":"OTP"}
+   both paths unusable ─► SilentLoginException ─► OTP     (computer sign-in: QR, step 5)
 ```
 
-Who does what: the **app** shows the screen and runs `authorize()` over mobile data. The **bank
-backend** keeps the PKCE verifier and state, makes every CAMARA call and decides. The **app never
-receives a phone number, a CAMARA token or a verdict it could be tricked into trusting**: only the
-bank's `loginSuccess` and session.
+Who does what: the **app** shows the screen and calls `SilentLogin.run`. The **bank backend** keeps the
+PKCE verifier and state, presents the TS.43 token, makes every CAMARA call and decides. The **app never
+receives a phone number, a CAMARA token or a verdict it could be tricked into trusting**: only the bank's
+`loginSuccess` and session.
 
 ### Step 0: what you need
 
 | | |
 |---|---|
-| Bank backend | the five endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides) |
+| Bank backend | the six endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides) |
 | Gateway values | the operator's Restlink base URL and its `issuer` (discovery document); the app's tenant key for the QR claim |
 | SDK | `ue-sdk-android-<version>.jar` (`mvn -f sdk/pom.xml package`), Java 8 bytecode, minSdk 24, no dependencies |
-| Flutter packages | `http`, `flutter_secure_storage`, `mobile_scanner` (only for the QR scanner) |
+| v2 token source | an `OperatorTokenSource` the operator provides (an operator app or OS component that returns a TS.43 temporary token). Until then pass `null`: `SilentLogin` records `no_token_source` and runs v1 |
+| Flutter packages | `flutter_secure_storage`, `mobile_scanner` (only for the QR scanner) |
 
 ### Step 1: design the login screen
 
-One phone-number field and **one primary button**. The silent login runs only on a tap, never on
-start-up, and the screen has four states:
+One phone-number field and **one primary button**. The sign-in runs only on a tap, never on start-up,
+and the screen has four states:
 
 | State | What the user sees | Buttons |
 |---|---|---|
 | idle | number field, "Sign in with my mobile number" (operator green `#078930`), the hint "Uses your mobile data for a moment. No SMS code needed." | sign in; "Signing in on a computer? Scan its QR code" |
-| checking | spinner in the button, "Checking your mobile line…" (takes 1-3 s, at most 15 s) | all disabled |
+| checking | spinner in the button, "Checking your mobile line…" (v1 takes 1-3 s, at most 15 s; v2 at most 10 s) | all disabled |
 | signed in | next screen (`/home`) | — |
 | fallback | why, in plain words ("Turn on mobile data, or sign in with a code instead.") | "Send me a one-time code" |
 
@@ -63,16 +67,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import 'bank_api.dart';
 import 'qr_screens.dart';
 import 'silent_auth.dart';
 
 enum _Phase { idle, working, done, otp }
 
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key, required this.api});
-
-  final BankApi api;
+  const LoginScreen({super.key});
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -88,16 +89,12 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _signIn() async {
     setState(() { _phase = _Phase.working; _message = 'Checking your mobile line…'; });
-    final phone = _phone.text.trim();
-    String? loginId;
     try {
-      final start = await widget.api.start(phone);                       // 1. bank backend: PKCE, state
-      loginId = start.loginId;
-      final r = await SilentAuth.authorize(start.authorizeUrl);          // 2. SDK: over mobile data
-      final outcome = await widget.api.complete(loginId, r.code, r.state); // 3. bank: verify + SIM swap
-      await _show(outcome);
-    } on PlatformException catch (e) {                                   // the SDK could not prove the line
-      if (loginId != null) await widget.api.failed(loginId, e.code);
+      // 2+3. SDK: SIM-based (v2) first, network-based (v1) as the fallback; the bank runs
+      // Number Verification and SIM Swap and answers loginSuccess true or false.
+      final answer = await SilentAuth.signIn(_phone.text.trim());
+      await _show(answer);
+    } on PlatformException catch (e) {                                   // no path could prove the line
       _fallBack(e.code == 'cellular_unavailable'
           ? 'Turn on mobile data, or sign in with a code instead.'
           : 'We could not confirm your mobile line.');
@@ -317,10 +314,7 @@ class _QrConfirmScreenState extends State<QrConfirmScreen> {
 ```dart
 import 'package:flutter/material.dart';
 
-import 'bank_api.dart';
 import 'login_screen.dart';
-
-const bankBackend = String.fromEnvironment('BANK_BACKEND', defaultValue: 'https://api.bank.example.et');
 
 void main() => runApp(const BankApp());
 
@@ -332,7 +326,7 @@ class BankApp extends StatelessWidget {
         title: 'Bank',
         theme: ThemeData(colorSchemeSeed: const Color(0xFF078930), useMaterial3: true),
         routes: {
-          '/': (_) => LoginScreen(api: BankApi(bankBackend)),
+          '/': (_) => const LoginScreen(),
           '/home': (_) => const Scaffold(body: Center(child: Text('Welcome'))),
           '/otp': (_) => const Scaffold(body: Center(child: Text('Your existing OTP screen'))),
         },
@@ -343,11 +337,12 @@ class BankApp extends StatelessWidget {
 ### Step 2: connect the screen to the SDK
 
 **2a. Add the SDK and the permissions.** Copy the jar to `android/app/libs/` and declare it with the
-gateway values in `android/app/build.gradle.kts`:
+backend and gateway values in `android/app/build.gradle.kts`:
 
 ```kotlin
 android {
     defaultConfig {
+        buildConfigField("String", "BANK_BASE_URL", "\"https://api.bank.example.et\"")
         // Restlink gateway of the operator, and the app's own tenant key for the QR claim.
         buildConfigField("String", "SAS_BASE_URL", "\"https://sas.example.et\"")
         buildConfigField("String", "SAS_ISSUER", "\"https://sas.example.et\"")
@@ -361,8 +356,8 @@ dependencies {
 ```
 
 `android/app/src/main/AndroidManifest.xml`: the permissions, and `mcc|mnc` in `configChanges`.
-Bringing mobile data up changes the configuration, and Android would otherwise recreate the Activity
-in the middle of the login (it then runs twice or loses its result):
+Bringing mobile data up changes the configuration, and Android would otherwise recreate the Activity in
+the middle of the login (it then runs twice or loses its result):
 
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
@@ -380,14 +375,81 @@ in the middle of the login (it then runs twice or loses its result):
 
 | Product | Device call | Where |
 |---|---|---|
-| Number Verification (network-based, v1) | `NumberVerification.authorize(url)` → `code`, `state` | bridge method `authorize` |
+| Number Verification, SIM-based first (v2), network-based fallback (v1) | `SilentLogin.builder(context)…build().run(backend)` | bridge method `signIn` |
+| — v2 | `OperatorTokenSource.fetch()` → the token goes to `backend.withOperatorToken` | inside `SilentLogin` |
+| — v1 | `backend.startNetworkLogin()` → `NumberVerification.authorize(url)` → `backend.completeNetworkLogin(code, state)` | inside `SilentLogin` |
 | SIM Swap | **none on the phone**: the bank backend asks with a 2-legged token and the verified number | backend `simSwapCheck` |
 | Confirm a computer sign-in (QR) | `QrSessionClient.parsePayload`, `initiation(...)`, `claim(..., bindingCode)` | bridge methods `qrInitiation`, `qrClaim` |
-| SIM-based (v2, Wi-Fi) | Digital Credentials API → SD-JWT to the backend | [SIM-based on Android](#sim-based-on-android-digital-credentials-api) |
 
-**2c. The Kotlin bridge.** Blocking SDK calls run on a background executor, and the answer goes back
-to Dart on the main thread. The SDK's error code becomes the `PlatformException.code`.
-`android/app/src/main/kotlin/…/SilentAuthBridge.kt`:
+`SilentLogin` falls back to v1 when there is no token source (`no_token_source`), the source gives no
+token (`no_token`), fails (`token_source_failed`) or is too slow (`token_source_timeout`), or the bank
+says the token is unusable (`token_unusable`). A usable token whose verification says "not this number"
+is the bank's **false**, not a reason to try v1. `Mode.NETWORK_ONLY` and `Mode.SIM_ONLY` force one path.
+
+**2c. The bank backend as `SilentLogin` sees it.** The three operations of `SilentLogin.Backend`, over
+HTTP to the bank's own backend. `BankBackend.kt`:
+
+```kotlin
+package et.restlink.sample.bank_login
+
+import et.restlink.uesdk.android.SilentLogin
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * The bank backend as SilentLogin sees it: v2 first (hand over the TS.43 token), v1 as the
+ * fallback (start + complete). One instance per sign-in attempt. Answers are the bank's JSON.
+ */
+class BankBackend(private val bankBaseUrl: String, private val phone: String) : SilentLogin.Backend<JSONObject> {
+
+    private var loginId: String? = null
+
+    /** v2: null means "token unusable" and makes SilentLogin run v1. */
+    override fun withOperatorToken(operatorToken: String): JSONObject? {
+        val a = post("/api/login/operator-token", JSONObject().put("phone", phone).put("operatorToken", operatorToken))
+        return if (a.optBoolean("tokenUnusable")) null else a
+    }
+
+    /** v1: the bank builds the authorization URL (PKCE, state, prompt=none). */
+    override fun startNetworkLogin(): String {
+        val a = post("/api/login/start", JSONObject().put("phone", phone))
+        loginId = a.getString("loginId")
+        return a.getString("authorizeUrl")
+    }
+
+    /** v1: the code and state the SDK caught on the redirect. */
+    override fun completeNetworkLogin(code: String, state: String): JSONObject =
+        post("/api/login/complete", JSONObject().put("loginId", loginId).put("code", code).put("state", state))
+
+    /** Tell the bank the device could not prove the line (the login id is spent). */
+    fun reportFailure(error: String) {
+        val id = loginId ?: return
+        try { post("/api/login/failed", JSONObject().put("loginId", id).put("error", error)) } catch (_: IOException) {}
+    }
+
+    private fun post(path: String, body: JSONObject): JSONObject {
+        val c = URL(bankBaseUrl + path).openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 10_000
+            c.readTimeout = 20_000
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (c.responseCode != 200) throw IOException("bank backend answered ${c.responseCode}")
+            return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        } finally {
+            c.disconnect()
+        }
+    }
+}
+```
+
+**2d. The Kotlin bridge.** Blocking SDK calls run on a background executor, and the answer goes back to
+Dart on the main thread. The SDK's error code becomes the `PlatformException.code`.
+`SilentAuthBridge.kt`:
 
 ```kotlin
 package et.restlink.sample.bank_login
@@ -406,8 +468,9 @@ import et.restlink.uesdk.android.CellularBearer
 import et.restlink.uesdk.android.CellularRequirement
 import et.restlink.uesdk.android.CellularUnavailableException
 import et.restlink.uesdk.android.Connector
-import et.restlink.uesdk.android.NumberVerification
+import et.restlink.uesdk.android.OperatorTokenSource
 import et.restlink.uesdk.android.QrSessionClient
+import et.restlink.uesdk.android.SilentLogin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.IOException
@@ -422,27 +485,45 @@ import java.util.concurrent.TimeUnit
  */
 class SilentAuthBridge(
     private val context: Context,
+    private val bankBaseUrl: String,
     private val sasBaseUrl: String,
-    sasIssuer: String,
+    private val sasIssuer: String,
     private val tenantKey: String?,
+    /** The operator's TS.43 temporary-token source (v2), or null until the operator provides one. */
+    private val operatorTokens: OperatorTokenSource? = null,
 ) : MethodChannel.MethodCallHandler {
 
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    private val nv: NumberVerification = NumberVerification.builder(context)
-        .requirement(CellularRequirement.CELLULAR)     // CELLULAR_4G_PLUS to refuse 2G/3G
-        .expectedIssuer(sasIssuer)                     // RFC 9207: the callback must come from it
-        .build()
 
     private val qr = QrSessionClient()
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            // Number Verification (and SIM Swap: same device step, the bank decides the scope).
-            "authorize" -> answer(result) {
-                val r = nv.authorize(call.argument<String>("url")!!)
-                mapOf("code" to r.code(), "state" to r.state())
+            // Sign-in: SIM-based (v2) first, network-based (v1) as the fallback. Number Verification
+            // and SIM Swap both run at the bank; the phone only proves the line.
+            "signIn" -> answer(result) {
+                val bank = BankBackend(bankBaseUrl, call.argument<String>("phone")!!)
+                val login = SilentLogin.builder(context)
+                    .mode(SilentLogin.Mode.SIM_THEN_NETWORK)        // the default, written out
+                    .operatorTokens(operatorTokens)                 // null: v2 reports no_token_source, v1 runs
+                    .requirement(CellularRequirement.CELLULAR)      // v1: CELLULAR_4G_PLUS refuses 2G/3G
+                    .expectedIssuer(sasIssuer)                      // v1: RFC 9207 check of the redirect
+                    .build()
+                try {
+                    val r = login.run(bank)
+                    val a = r.answer()
+                    mapOf(
+                        "path" to r.path().name, "simReason" to r.simReason(),
+                        "loginSuccess" to (a.optBoolean("loginSuccess", false)),
+                        "session" to a.optString("session").ifEmpty { null },
+                        "reason" to a.optString("reason").ifEmpty { null },
+                    )
+                } catch (e: SilentLogin.SilentLoginException) {
+                    bank.reportFailure(e.networkError() ?: "device_error")
+                    throw e
+                }
             }
             "qrInitiation" -> answer(result) {
                 val id = QrSessionClient.parsePayload(call.argument<String>("scanned"))
@@ -474,6 +555,7 @@ class SilentAuthBridge(
                 main.post { result.success(value) }
             } catch (e: Exception) {
                 val code = when (e) {
+                    is SilentLogin.SilentLoginException -> e.networkError() ?: "device_error"
                     is CellularUnavailableException -> "cellular_unavailable"
                     is AuthorizationException -> e.error()        // access_denied, invalid_state, …
                     is QrSessionClient.NoSuchSessionException -> "no_such_session"
@@ -543,6 +625,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler(
                 SilentAuthBridge(
                     applicationContext,                       // app scope: survives Activity recreation
+                    bankBaseUrl = BuildConfig.BANK_BASE_URL,  // e.g. https://api.bank.example.et
                     sasBaseUrl = BuildConfig.SAS_BASE_URL,    // e.g. https://sas.example.et
                     sasIssuer = BuildConfig.SAS_ISSUER,       // the gateway's discovery "issuer"
                     tenantKey = BuildConfig.SAS_APP_KEY,      // the app's own tenant key (QR only)
@@ -552,7 +635,7 @@ class MainActivity : FlutterActivity() {
 }
 ```
 
-**2d. The Dart side of the channel.** `lib/silent_auth.dart`:
+**2e. The Dart side of the channel.** `lib/silent_auth.dart`:
 
 ```dart
 import 'package:flutter/services.dart';
@@ -563,11 +646,18 @@ import 'package:flutter/services.dart';
 class SilentAuth {
   static const _channel = MethodChannel('et.restlink/silent_auth');
 
-  /// Runs the bank backend's authorization URL over mobile data and returns the
-  /// code and state the SDK caught on the redirect. Never log them.
-  static Future<({String code, String state})> authorize(String authorizeUrl) async {
-    final r = await _channel.invokeMapMethod<String, String>('authorize', {'url': authorizeUrl});
-    return (code: r!['code']!, state: r['state']!);
+  /// Signs in: SIM-based (v2) first, network-based (v1) as the fallback, all in the SDK;
+  /// the bank backend decides. Returns the bank's answer; throws PlatformException with
+  /// the SDK's code when no path could prove the line.
+  static Future<LoginAnswer> signIn(String phoneE164) async {
+    final r = await _channel.invokeMapMethod<String, Object?>('signIn', {'phone': phoneE164});
+    return LoginAnswer(
+      loginSuccess: r!['loginSuccess'] == true,     // anything but true is false
+      session: r['session'] as String?,
+      reason: r['reason'] as String?,
+      path: r['path'] as String?,                   // SIM_BASED or NETWORK
+      simReason: r['simReason'] as String?,         // why v2 was not used, when v1 answered
+    );
   }
 
   /// Reads where and when a desktop sign-in started, from the scanned QR text.
@@ -609,116 +699,65 @@ class QrInitiation {
   final String? device;
   final String? location;
 }
-```
-
-### Step 3: connect to the bank backend, and where the result comes from
-
-The SDK follows the gateway's redirects **over mobile data** until the redirect to the bank's
-registered `redirect_uri`. It **catches** that redirect, never loads it, and checks its `state`. It
-then returns the `code` and `state` it carried: that is the "callback". The app sends both to its
-backend at once:
-
-1. `POST /api/login/start {"phone":"+2519…"}` → `{loginId, authorizeUrl, state}` (the app ignores `state`:
-   the SDK checks it). The backend built the URL
-   (`nv.start`: PKCE S256, `state`, `nonce`, `prompt=none`) and kept the verifier.
-2. `SilentAuth.authorize(authorizeUrl)` → `{code, state}` (bridge → `NumberVerification.authorize`).
-3. `POST /api/login/complete {loginId, code, state}`. The backend runs, in this order:
-   - `nv.complete(code, state)`: the state is taken once, the code is redeemed with the PKCE verifier
-     and `private_key_jwt`.
-   - `nv.verify(token, phone)` (Number Verification): **true** only if the operator says the line
-     that made the request is the number typed.
-   - `nv.clientCredentials(SCOPE_SIM_SWAP_CHECK)` + `nv.simSwapCheck(t, phone, 240)` (SIM Swap):
-     **true** when the SIM changed in the last 240 hours.
-   - Decision: `loginSuccess = verified && !swapped`.
-
-The decision table and the full backend are in the
-[reference login backend](../bank-backend/README.md#how-the-bank-decides-true-or-false).
-`lib/bank_api.dart` is the app's whole contract with it:
-
-```dart
-import 'dart:convert';
-
-import 'package:http/http.dart' as http;
 
 /// The bank backend's answer: loginSuccess is the only thing the app acts on.
 class LoginAnswer {
-  LoginAnswer(this.loginSuccess, this.session, this.reason, this.next);
+  LoginAnswer({required this.loginSuccess, this.session, this.reason, this.path, this.simReason});
 
   final bool loginSuccess;  // true only when the bank issued a session
   final String? session;    // the bank's own session token (store it securely)
-  final String? reason;     // why not: NUMBER_NOT_VERIFIED, SIM_SWAPPED, access_denied, …
-  final String? next;       // what to offer instead: "OTP"
-
-  factory LoginAnswer.fromJson(Map<String, dynamic> j) => LoginAnswer(
-        j['loginSuccess'] == true,          // anything but a JSON true is false
-        j['session'] as String?,
-        j['reason'] as String?,
-        j['next'] as String?,
-      );
-}
-
-/// The app's calls to ITS OWN bank backend. The app never calls the operator's CAMARA APIs.
-class BankApi {
-  BankApi(this.baseUrl);
-
-  final String baseUrl;   // e.g. https://api.bank.example.et
-
-  /// POST /api/login/start → {loginId, authorizeUrl}
-  Future<({String loginId, String authorizeUrl})> start(String phoneE164) async {
-    final j = await _post('/api/login/start', {'phone': phoneE164});
-    return (loginId: j['loginId'] as String, authorizeUrl: j['authorizeUrl'] as String);
-  }
-
-  /// POST /api/login/complete → {loginSuccess, session?, reason?, next?}
-  Future<LoginAnswer> complete(String loginId, String code, String state) async =>
-      LoginAnswer.fromJson(await _post('/api/login/complete',
-          {'loginId': loginId, 'code': code, 'state': state}));
-
-  /// POST /api/login/failed → {loginSuccess:false, reason, next}
-  Future<LoginAnswer> failed(String loginId, String error) async =>
-      LoginAnswer.fromJson(await _post('/api/login/failed', {'loginId': loginId, 'error': error}));
-
-  Future<Map<String, dynamic>> _post(String path, Map<String, Object?> body) async {
-    final r = await http
-        .post(Uri.parse('$baseUrl$path'),
-            headers: {'Content-Type': 'application/json'}, body: jsonEncode(body))
-        .timeout(const Duration(seconds: 20));
-    if (r.statusCode != 200) {
-      throw http.ClientException('bank backend answered ${r.statusCode}');
-    }
-    return jsonDecode(r.body) as Map<String, dynamic>;
-  }
+  final String? reason;     // why not: NUMBER_NOT_VERIFIED, SIM_SWAPPED, …
+  final String? path;       // SIM_BASED (v2) or NETWORK (v1)
+  final String? simReason;  // no_token_source, token_unusable, … when v1 was used
 }
 ```
 
+### Step 3: what the bank backend receives, and where the result comes from
+
+- **v2:** `POST /api/login/operator-token {phone, operatorToken}`. The bank calls
+  `nv.verifyWithOperatorToken(token, phone)`: a JWT-bearer grant with `sub=operatortoken:<token>`, then
+  `/verify`. The result is null when the token is unusable (`{"tokenUnusable":true}`, and the SDK runs
+  v1), otherwise true or false.
+- **v1:** `POST /api/login/start {phone}` → `{loginId, authorizeUrl, state}`. The SDK follows the
+  gateway's redirects **over mobile data** until the redirect to the bank's registered `redirect_uri`,
+  catches it without loading it, and checks its `state`. That is the "callback": its `code` and `state`
+  go to `POST /api/login/complete {loginId, code, state}`, where the bank calls `nv.complete` (PKCE,
+  `private_key_jwt`) and `nv.verify(token, phone)`.
+- **Both:** when the number is verified, the bank asks SIM Swap
+  (`nv.clientCredentials(SCOPE_SIM_SWAP_CHECK)` + `nv.simSwapCheck(t, phone, 240)`, **true** when the SIM
+  changed in the last 240 hours) and answers `loginSuccess = verified && !swapped`.
+
+The decision table and the full backend are in the
+[reference login backend](../bank-backend/README.md#how-the-bank-decides-true-or-false).
+
 ### Step 4: the bank answers true or false, the app acts on it
 
-| Backend answer | App does |
+| `signIn` result | App does |
 |---|---|
-| `{"loginSuccess":true,"session":"…"}` | store the session (`flutter_secure_storage`), go to `/home` |
-| `{"loginSuccess":false,"reason":"SIM_SWAPPED","next":"OTP"}` | "Your SIM card changed recently…" + OTP button |
-| `{"loginSuccess":false,"reason":"NUMBER_NOT_VERIFIED","next":"OTP"}` | "We could not confirm your mobile line." + OTP button |
-| HTTP error / timeout | treat as false |
+| `loginSuccess: true`, `session` | store the session (`flutter_secure_storage`), go to `/home` |
+| `loginSuccess: false`, `reason: SIM_SWAPPED` | "Your SIM card changed recently…" + OTP button |
+| `loginSuccess: false`, `reason: NUMBER_NOT_VERIFIED` | "We could not confirm your mobile line." + OTP button |
+| `PlatformException` | no path could prove the line: step 5 |
 
-That is `_show()` in `login_screen.dart` above. Only `loginSuccess == true` with a session logs the
-user in; a missing field, a string `"true"` or an error is false.
+`path` says which path answered (`SIM_BASED` or `NETWORK`) and `simReason` why v2 was not used: log
+them, never show them. Only `loginSuccess == true` with a session logs the user in.
 
 ### Step 5: when it fails, and the QR sign-in of a computer
 
-**On the phone, a failure goes to OTP.** The bridge raises the SDK's code, and the app reports it with
-`POST /api/login/failed` (the login id is spent) and shows the OTP button:
+**On the phone, a failure goes to OTP.** When neither path could prove the line, `SilentLogin` throws
+`SilentLoginException` with `simReason` (v2) and `networkError` (v1); the bridge reports the failure to
+the bank (`/api/login/failed`) and passes `networkError` to Dart:
 
 | `PlatformException.code` | Meaning | Text for the user |
 |---|---|---|
 | `cellular_unavailable` | mobile data off, no SIM, airplane mode | "Turn on mobile data, or sign in with a code instead." |
 | `access_denied`, `login_required` | the operator did not recognise the line (Wi-Fi route, VPN, other SIM) | "We could not confirm your mobile line." |
 | `invalid_state`, `invalid_issuer`, `invalid_response` | the redirect was not this login's answer | same; log it, it may be an attack |
-| `network_error` | timeout within the 15 s budget | same |
+| `timeout`, `network_error` | the 15 s budget ran out, transport error | same |
 
-A phone cannot scan its own screen, so QR is **not** a fallback for the phone's own login. QR is
-how a **computer** signs in: the bank's web page shows a QR code and two digits (see the
-[Web guide](../ue-web/README.md#build-a-bank-login-app-step-by-step)), and the user confirms on this
-app:
+A phone cannot scan its own screen, so QR is **not** a fallback for the phone's own login. QR is how a
+**computer** signs in: the bank's web page shows a QR code and two digits (see the
+[Web guide](../ue-web/README.md#build-a-bank-login-app-step-by-step)), and the user confirms on this app:
 
 ```
  computer page             bank backend                 gateway                 this app
@@ -726,8 +765,7 @@ app:
  shows QR + "47"                                                          scan (QrScanScreen)
                                                       ◄── GET …/initiation ── qrInitiation()
                                                                           "Someone is signing in on
-                                                                           Chrome on Windows near
-                                                                           Addis Ababa — is it you?"
+                                                                           Chrome on Windows — is it you?"
                                                                           user types 47, "Yes"
                                                       ◄── POST …/claim over MOBILE DATA ── qrClaim()
                                                           verify FSM: is this line the number?
@@ -739,25 +777,96 @@ app:
 
 - `qrInitiation` → `QrSessionClient.initiation(...)`: where and when the sign-in started. Show it
   **before** anything is sent. "No, it was not me" means: do not claim.
-- `qrClaim` → `QrSessionClient.claim(..., bindingCode)` over a cellular `Network` the bridge
-  requests. `approved` is true only when the operator verified this phone's line. A wrong or
-  missing code burns the session (`BINDING_CODE_MISMATCH`): start again on the computer.
-- The answer of the claim is for the phone's own message only. **The computer is signed in only by
-  the bank backend's poll** (`loginSuccess` true), never by anything the phone says.
-- The QR client calls need the app's tenant key (`SAS_APP_KEY`). Give the mobile app its own tenant
-  entry, so that it can be rotated without touching the bank's server key.
+- `qrClaim` → `QrSessionClient.claim(..., bindingCode)` over a cellular `Network` the bridge requests.
+  `approved` is true only when the operator verified this phone's line. A wrong or missing code burns
+  the session (`BINDING_CODE_MISMATCH`): start again on the computer.
+- **The computer is signed in only by the bank backend's poll** (`loginSuccess` true), never by anything
+  the phone says.
+- The QR calls need the app's tenant key (`SAS_APP_KEY`). Give the mobile app its own tenant entry, so
+  that it can be rotated without touching the bank's server key.
 
 ### Step 6: test it
 
 1. Lab: package and start the Restlink servers (`docs/BUILD.md`), and run the reference backend
-   against them. The flows above are what its end-to-end check covers.
-2. On a phone with the operator's SIM: Wi-Fi on and mobile data on → silent login succeeds. Mobile
-   data off → OTP. Another number typed → OTP. VPN on → OTP.
-3. Rotate the phone and switch apps during the 1-3 s of "Checking…": one login, one result.
-4. QR: open the bank's web login on a computer, scan, type the two digits, then "Yes" → the computer
-   is signed in. A wrong code → the computer shows the failure; "No" → nothing is sent.
-5. Production values: the real gateway base URL and issuer, the app tenant key, `expectedIssuer`
-   set, and TLS everywhere (the lab switch `allowInsecureHttpForLab` stays off).
+   against them.
+2. On a phone with the operator's SIM, no token source: Wi-Fi on and mobile data on → v1 signs in
+   (`simReason no_token_source`). Mobile data off → OTP. Another number → OTP. VPN on → OTP.
+3. With the operator's token source: Wi-Fi only → v2 signs in (`path SIM_BASED`). An expired token →
+   `token_unusable` → v1.
+4. Rotate the phone and switch apps during "Checking…": one login, one result.
+5. QR: the bank's web login on a computer, scan, type the two digits, "Yes" → the computer is signed in.
+   A wrong code → refused; "No" → nothing is sent.
+6. Production values: the real bank and gateway URLs and issuer, the app tenant key, TLS everywhere (the
+   lab switch `allowInsecureHttpForLab` stays off).
+
+## SIM-based first, network fallback (SilentLogin)
+
+`SilentLogin` runs one login over both CAMARA Number Verification paths and tries the
+**SIM-based** one first:
+
+- **v2, SIM-based.** The app gets a GSMA TS.43 temporary operator token from an
+  `OperatorTokenSource` (operator app, OS credential service, lab entitlement server) and
+  hands it to **its bank backend**. The backend presents it to the gateway (JWT bearer
+  `sub=operatortoken:<token>`, or CIBA `login_hint=operatortoken:<token>`) and verifies the
+  number. The device never puts the token in a URL. Works over Wi-Fi.
+- **v1, network-based.** The silent `/authorize` of `NumberVerification` over mobile data
+  (the section above). Used when v2 cannot be used.
+
+```
+ run(backend)
+  v2  no source ...................................... no_token_source       ─┐
+      source.fetch() threw ............................ token_source_failed   ─┤
+      source.fetch() answered after the v2 budget ..... token_source_timeout  ─┤
+      null / blank token .............................. no_token              ─┤
+      backend.withOperatorToken(token)                                         │
+         ├─ T (true OR false) ─► Result(SIM_BASED, T)                          │
+         └─ null ...................................... token_unusable        ─┤
+  v1  backend.startNetworkLogin() ─► NumberVerification.authorize(url) ◄───────┘
+      ─► backend.completeNetworkLogin(code, state) ─► Result(NETWORK, T, simReason)
+      v1 fails ─► SilentLoginException(simReason, networkError)
+```
+
+```java
+// Worker thread (not the main thread, not tied to an Activity): every call blocks.
+SilentLogin login = SilentLogin.builder(context)
+        .operatorTokens(tokenSource)                  // none: v2 unavailable, v1 only
+        .expectedIssuer("https://sas.example.et")     // v1 settings pass through
+        .build();                                     // mode SIM_THEN_NETWORK, v2 budget 10 s
+
+SilentLogin.Result<LoginAnswer> r = login.run(new SilentLogin.Backend<LoginAnswer>() {
+    @Override public LoginAnswer withOperatorToken(String token) throws IOException {
+        return bank.presentOperatorToken(token);      // null when the bank says "unusable"
+    }
+    @Override public String startNetworkLogin() throws IOException {
+        return bank.start();                          // the /authorize URL the backend built
+    }
+    @Override public LoginAnswer completeNetworkLogin(String code, String state) throws IOException {
+        return bank.complete(code, state);
+    }
+});
+// r.path() SIM_BASED or NETWORK; r.answer() is the bank's answer; r.simReason() why v2 was not used
+```
+
+On the bank's side, `NumberVerificationBackend.verifyWithOperatorToken(token, phone)`
+([`sdk/bank-backend`](../bank-backend/README.md)) is the v2 call: `TRUE` / `FALSE`, or `null`
+when the gateway refused the token grant — the backend then answers "unusable" and the SDK
+falls back. The reference login backend does not have a v2 endpoint yet; the names above
+(`presentOperatorToken`, …) are the app's own.
+
+| Rule | |
+|---|---|
+| Modes | `SIM_THEN_NETWORK` (default); `NETWORK_ONLY` never calls the source; `SIM_ONLY` never starts the network login |
+| Falls back to v1 | only for `no_token_source`, `no_token`, `token_source_failed`, `token_source_timeout`, `token_unusable` (`Result.simReason()`) |
+| Does not fall back | a usable token whose verification says "not this number" — that is the bank's answer (`SIM_BASED`, `false`) |
+| v2 budget | `simBudgetMs`, default 10 000 ms. The source is synchronous on the calling thread; the SDK measures it on the monotonic clock and drops a token returned after the budget (`token_source_timeout`) |
+| v1 settings | `requirement`, `expectedIssuer`, `allowedRedirectHosts`, `allowInsecureHttpForLab` (lab only), `bearerSource` (dual SIM, tests), `networkBudgetMs`. The inner `NumberVerification` has **no** token source of its own |
+| Both fail | `SilentLoginException` (an `IOException`): `simReason()` (null in `NETWORK_ONLY`) and `networkError()` — `cellular_unavailable`, the OAuth error (`access_denied`, …), `timeout`, `interrupted`, `network_error`, `invalid_authorize_url`, `no_answer` (null in `SIM_ONLY`). Fall back to OTP |
+| Bank backend down | an `IOException` from the adapter ends the call as is; no fallback (v1 needs the same backend) |
+| Privacy | no logging; `Result.toString()` and every message carry path and codes only, never the token, the code or the state |
+
+Tests: `SilentLoginTest` (22, fakes for every row above); end to end: cases F-G of
+`scripts/sdk-nv2-e2e.sh` (lab operator token → `SIM_BASED`; a garbage token →
+`token_unusable` → network login on the cell bearer → `NETWORK`).
 
 ## CAMARA Number Verification v2 (reference)
 

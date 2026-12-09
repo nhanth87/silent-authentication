@@ -40,6 +40,8 @@ import java.util.UUID;
  *     simSwapRetrieveDate(t)→ POST /sim-swap/v2/retrieve-date               {latestSimChange}
  *  alt  ciba(loginHint)     → /bc-authorize + poll /token  (operatortoken:, ipport:, tel:)
  *  alt  jwtBearer(subject)  → /token grant_type=jwt-bearer  (operatortoken:, tel:)
+ *  alt  verifyWithOperatorToken(tk, number) → jwtBearer(operatortoken:tk) + verify
+ *                             TRUE/FALSE, or null = token unusable (device falls back)
  * </pre>
  *
  * <h2>Fail-closed rules</h2>
@@ -221,6 +223,47 @@ public final class NumberVerificationBackend {
         form.put("assertion", config.clientKey().grantAssertion(config.clientId(), config.tokenEndpoint(),
                 subject, config.purpose() + " " + scope));
         return token(form, false);
+    }
+
+    /**
+     * SIM-based Number Verification with an operator token the device obtained (GSMA TS.43
+     * temporary token) and sent to this backend: the JWT bearer grant with
+     * {@code sub=operatortoken:<token>} ({@link #jwtBearer(String, String)}), then
+     * {@code POST /verify} with {@code phoneNumber}.
+     *
+     * <p>Answer to relay to the device SDK's {@code SilentLogin} adapter:</p>
+     * <ul>
+     *   <li>{@code TRUE} / {@code FALSE} — the verdict. A usable token for another number is
+     *       {@code FALSE}: the device must not retry the network path for it.</li>
+     *   <li>{@code null} — the token is unusable: the token endpoint refused the grant with a
+     *       4xx OAuth error. An invalid grant assertion is answered {@code invalid_grant}
+     *       (RFC 7523 §3.1); the Restlink gateway uses it for an unknown, expired or spent
+     *       operator token. The device then falls back to network-based verification.</li>
+     * </ul>
+     * A 5xx or malformed token answer, a refused {@code /verify} and a transport failure are
+     * thrown, never turned into null: the gateway is the same on both paths.
+     *
+     * @throws IllegalArgumentException a blank token or phone number (nothing is sent)
+     * @throws NvApiException           the gateway faulted, or {@code /verify} refused
+     */
+    public Boolean verifyWithOperatorToken(String operatorToken, String phoneNumber)
+            throws IOException, InterruptedException {
+        if (operatorToken == null || operatorToken.isBlank()) {
+            throw new IllegalArgumentException("operator token is empty");
+        }
+        if (phoneNumber == null || phoneNumber.isBlank()) {
+            throw new IllegalArgumentException("phone number is empty");
+        }
+        AccessToken token;
+        try {
+            token = jwtBearer("operatortoken:" + operatorToken, SCOPE_VERIFY);
+        } catch (NvApiException refused) {
+            if (refused.status() >= 400 && refused.status() < 500) {
+                return null;
+            }
+            throw refused;
+        }
+        return verify(token, phoneNumber);
     }
 
     /**

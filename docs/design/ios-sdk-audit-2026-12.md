@@ -416,3 +416,54 @@ Not done, and why:
 
 Evidence: `swift test` in `swift:5.10-jammy` — `Executed 118 tests, with 3 tests skipped
 and 0 failures` (was 104 / 3 / 0).
+
+## SIM-based first, network fallback (2026-12-09) — `SilentLogin`, App Clip token source
+
+**This section overrides section 6's statement "No API was added."** On the owner's
+decision of 2026-12-09 the device SDKs try SIM-based verification (v2, a GSMA TS.43
+temporary token) first and network-based (v1, the silent `/authorize`) second, and on iOS
+the token comes through the **operator's** App Clip. Two public types were added. What
+section 6 says about the platform still holds: a third-party app cannot obtain the token
+by itself, the flow is not silent, and it needs an operator App Clip with Apple carrier
+entitlements. What changed is that the SDK now has the bank-app half of that flow, and
+the token goes to the bank backend, never into a URL the device sends (P12 does not apply
+to the new path; the deprecated `Configuration.operatorTokens` seam is unchanged).
+
+| Added | What it does | File |
+|---|---|---|
+| `SilentLogin` | Modes `SIM_THEN_NETWORK` (default), `NETWORK_ONLY`, `SIM_ONLY`. Source → token within `simBudget` (60 s: the user leaves the app) → `Backend.withOperatorToken` → answer (`SIM_BASED`); on `no_token_source`, `no_token`, `token_source_failed`, `token_source_timeout` or `token_unusable` the reason is kept and v1 runs (`NETWORK`). Both failed → `SilentLogin.Failure(simReason, networkError)`. Bank-backend errors and the caller's cancellation end the call unchanged, never a fallback. The source is raced against the budget with `NumberVerification.race` (resume-once), so a source that ignores cancellation cannot hold the call. The v1 `NumberVerification` is built with `operatorTokens` cleared. | `Sources/UESDK/SilentLogin.swift` |
+| `SilentLogin.Backend<Answer>` | A struct of three closures rather than a protocol with an associated type: the app wires the client it already has, no conforming type, no generic constraint at the call site (and a protocol nested in a type needs a newer compiler than the package's 5.9 tools version). nil from `withOperatorToken` means "unusable token"; a false verdict is an answer. | same |
+| `AppClipOperatorTokenSource` | Opens `operatorURL` + `return_uri=<returnURL>&state=<32 random bytes, base64url>` (existing query kept, percent-encoded); `handle(_:)` takes only `returnURL`'s scheme + host + path with the pending `state` (constant time), a token non-blank and ≤ 4096 bytes, no repeated `state` / `token`; `error` → nil. One pending request (a new fetch ends the old with nil); cancellation and `open` = false → nil. Both URLs https, no userinfo; the operator URL may not already carry the return URI or state. Default `open` = `UIApplication.shared.open` under `#if canImport(UIKit)`. | `Sources/UESDK/AppClipOperatorTokenSource.swift` |
+
+Network-path error codes in `Failure.networkError` are the strings the Android
+SilentLogin sets: `cellular_unavailable` (`CellularBearer.Unavailable`), `timeout`
+(`TransportError.timedOut`, the 15 s budget), `invalid_authorize_url`
+(`AuthorizeURL.Invalid`; its rule stays off the code), `network_error` for any other
+transport failure, and the code of an `AuthorizationError` unchanged. Android's
+`interrupted` is a thrown `CancellationError` here (the Swift convention), not a code;
+Android's `no_answer` cannot occur, because `completeNetworkLogin` returns a non-optional
+answer. The token is handed to the backend exactly as the source returned it.
+
+Tests (`Tests/UESDKTests/SilentLoginTests.swift` 19, `AppClipOperatorTokenSourceTests.swift`
+12), all written before the code and run against an API skeleton first. Seen red:
+SilentLogin 15 of the first 16 (e.g. `Failure(simReason: nil, networkError: nil)` is not
+equal to `Failure(simReason: noToken, networkError: "cellular_unavailable")`; "expected
+CancellationError, got Failure"; "token: expected the bank's error"); after the codes were
+aligned with Android, `invalid_authorize_url` and `timeout` ("network: invalid_request" /
+"network: network_error" is not equal to …); the App Clip source 11 of 12 ("the operator
+URL was not opened", "XCTAssertEqual failed: 0 is not equal to 1", "did not throw error -
+http://clip.operator.example/nv / https://bank.example/r"). Passed before the change, so
+they guard only: `testDefaultsAreSimFirstWithASixtySecondBudget` (declared defaults),
+`testNoPendingRequestConsumesNothing`, `testAnotherTransportFailureIsNetworkError` and
+`testTheTokenReachesTheBankExactlyAsReturned` (behaviour already in place when written).
+
+Not proven, added to section 9:
+
+| # | Test | Expect |
+|---|---|---|
+| T16 | Operator App Clip round trip on an iPhone (iOS 18.6+): bank app → App Clip card → back through the universal link | `handle` returns true once; `SilentLogin` path `SIM_BASED`; the bank backend's verdict |
+| T17 | Same, the user returns without finishing / the App Clip answers `error` | `token_source_timeout` after `simBudget` / `no_token`; the network path runs |
+| T18 | The app is suspended while the user is in the App Clip | the 60 s budget still ends the wait when the app is back; no second callback is consumed |
+
+Evidence: `swift test` in `swift:5.10-jammy` — `Executed 172 tests, with 3 tests skipped
+and 0 failures` (was 141 / 3 / 0).

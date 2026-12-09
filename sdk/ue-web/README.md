@@ -14,6 +14,7 @@ local HTTP servers.
 
 | Import | What it is |
 |---|---|
+| `@restlink/ue-sdk-web/silent-login` | `silentLogin()`: SIM-based (operator token, through the bank) first, network-based navigation as the fallback |
 | `@restlink/ue-sdk-web/number-verification` | authorization request check, silent navigation, callback, Digital Credentials call |
 | `@restlink/ue-sdk-web/digital-credential` | the two documents of the SIM-based path: the request for the OS, the token in its answer |
 | `@restlink/ue-sdk-web/qr-session` | desktop half of the QR hand-off (open, status, poll) |
@@ -22,8 +23,10 @@ local HTTP servers.
 
 ## Build a bank login app, step by step
 
-This guide builds the login page of a bank web site with this package. On a **phone browser** it
-tries the silent login (Number Verification, then SIM Swap at the bank). On a **computer**, which has
+This guide builds the login page of a bank web site with this package. On a **phone browser**,
+`silentLogin()` tries the SIM-based login (v2) first when the page has a TS.43 token source (only inside
+the bank's own webview), and otherwise, or when the token is unusable, the network-based login (v1, the
+silent navigation); the bank runs Number Verification and SIM Swap. On a **computer**, which has
 no SIM, it uses the QR sign-in: the bank's mobile app on the user's phone confirms. Plain HTML and
 ES modules, no framework. The scripts were syntax-checked and their imports checked against this
 package. They have not run in a browser yet (see the audit). The backend calls were run end to end
@@ -46,9 +49,10 @@ and the page falls back. That is why a computer always uses QR.
 
 | | |
 |---|---|
-| Bank backend | the five endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides), on the same site as the pages (or with CORS for them) |
+| Bank backend | the six endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides), on the same site as the pages (or with CORS for them) |
 | Gateway values | the operator's Restlink `issuer`; the registered `redirect_uri` is the callback page, e.g. `https://bank.example.et/cb` |
-| Package | `@restlink/ue-sdk-web` 0.4.0 (ES2020, no dependencies), served to the page by your bundler |
+| Package | `@restlink/ue-sdk-web` 0.5.0 (ES2020, no dependencies), served to the page by your bundler |
+| v2 token source | none in a plain browser (`silentLogin` reports `no_token_source` and runs v1); inside the bank's own webview, a native bridge function returning a TS.43 token |
 | QR renderer | any library that draws a string as a QR code (the example uses `qrcode`) |
 | Phone app | the bank's Android or iOS app with the QR confirmation ([Android](../ue-android/README.md#step-5-when-it-fails-and-the-qr-sign-in-of-a-computer), [iOS](../ue-ios/README.md#step-5-when-it-fails-and-the-qr-sign-in-of-a-computer)) |
 
@@ -106,19 +110,21 @@ sign-in, and a QR panel that shows the code and the two digits big enough to rea
 
 | Product | SDK call | Where |
 |---|---|---|
-| Number Verification (network-based, v1) | `startAuthorization(authorizeUrl)` (navigates this window, silently) | `login.js` |
+| Number Verification, SIM-based first (v2), network-based fallback (v1) | `silentLogin({operatorTokenSource, backend})` | `login.js` |
+| — v1 | `startAuthorization(authorizeUrl)` inside `silentLogin` (navigates this window, silently) | `login.js` |
 | | `parseAuthorizationCallback(url, state, {expectedIssuer, redirectUri})`, `clearCallbackFromHistory()` | `callback.js` |
 | SIM Swap | **none in the page**: the bank backend asks with a 2-legged token | backend `simSwapCheck` |
 | Computer sign-in (QR) | none in the page: the bank backend opens the session, the phone app claims it | `/api/login/qr/*` |
 | SIM-based (v2) | Digital Credentials API (`requestSimCredential`), OS sheet, SD-JWT to the backend | [SIM-based through the Digital Credentials API](#sim-based-through-the-digital-credentials-api-digital-credential) |
 
-`startAuthorization` checks the URL the backend built (https, PKCE S256, `prompt=none`, `state`) and
+`silentLogin` resolves `{path:'SIM_BASED', answer}` when the bank answered v2 here, or
+`{path:'NETWORK', navigated:true}` just before the page leaves for v1. In v1, `startAuthorization`
+checks the URL the backend built (https, PKCE S256, `prompt=none`, `state`) and
 refuses to leave when the browser says it is on Wi-Fi or ethernet (`CellularUnavailableError`).
 `login.js`:
 
 ```js
-import { startAuthorization } from '@restlink/ue-sdk-web/number-verification';
-import { CellularUnavailableError } from '@restlink/ue-sdk-web';
+import { silentLogin, SilentLoginError } from '@restlink/ue-sdk-web/silent-login';
 import QRCode from 'qrcode';   // any QR renderer; this one draws on a canvas
 
 const BANK = 'https://api.bank.example.et';   // the bank backend (same site, or CORS-enabled)
@@ -140,19 +146,34 @@ function say(text, { otp = false } = {}) {
   $('otp').hidden = !otp;
 }
 
-// Step 2: the button → bank start → SDK navigation (silent, prompt=none).
+// Step 2: the button → SDK: SIM-based (v2) first, network-based (v1) as the fallback.
 $('silent').addEventListener('click', async () => {
   if (!validPhone()) return say('Enter your number as +251…');
   $('silent').disabled = true;
   say('Checking your mobile line…');
   try {
-    const { loginId, authorizeUrl, state } = await post('/api/login/start', { phone: phone() });
-    // The callback page needs both to finish the login; nothing else is kept.
-    sessionStorage.setItem('login', JSON.stringify({ loginId, state }));
-    startAuthorization(authorizeUrl);       // leaves this page; the answer comes to callback.html
+    const r = await silentLogin({
+      // v2 needs a TS.43 token source. A plain browser has none (v2 reports no_token_source and
+      // v1 runs); inside the bank's own webview, the native app can supply one through a bridge.
+      operatorTokenSource: globalThis.BankApp?.operatorToken ?? null,
+      backend: {
+        // v2: the bank presents the token; null means "unusable", and v1 runs.
+        async withOperatorToken(token) {
+          const a = await post('/api/login/operator-token', { phone: phone(), operatorToken: token });
+          return a.tokenUnusable ? null : a;
+        },
+        // v1: the bank builds the authorization URL; the callback page needs loginId and state.
+        async startNetworkLogin() {
+          const { loginId, authorizeUrl, state } = await post('/api/login/start', { phone: phone() });
+          sessionStorage.setItem('login', JSON.stringify({ loginId, state }));
+          return authorizeUrl;
+        },
+      },
+    });
+    if (r.path === 'SIM_BASED') finish(r.answer);   // v2 answered here; v1 has left for callback.html
   } catch (e) {
     $('silent').disabled = false;
-    if (e instanceof CellularUnavailableError) {
+    if (e instanceof SilentLoginError && e.networkError === 'cellular_unavailable') {
       say('This browser is not on mobile data. Sign in with your phone (QR) or with a code.', { otp: true });
     } else {
       say('Silent sign-in is unavailable right now.', { otp: true });
@@ -302,7 +323,7 @@ JSON, which suits the mobile apps; change that one line for the web.
 
 | Where it failed | What the user sees next |
 |---|---|
-| `CellularUnavailableError` before leaving the page (Wi-Fi / ethernet reported) | QR (on a computer) or OTP |
+| `SilentLoginError` with `networkError: 'cellular_unavailable'` before leaving the page (Wi-Fi / ethernet reported) | QR (on a computer) or OTP |
 | callback with `access_denied` (the operator did not see its own address) | links to QR and OTP |
 | `invalid_state`, `invalid_issuer`, `invalid_response` | same; log it |
 | bank `loginSuccess: false` | OTP (and QR on a computer) |
@@ -336,6 +357,92 @@ A bank whose backend is in Node can open and poll the hand-off with `QrSessionCl
    moves to `/home` by itself. Wait 120 s instead → expired.
 4. Production values: the real `issuer` and `redirect_uri`, TLS everywhere (`allowInsecureHttp`
    stays off), the session as an HttpOnly cookie.
+
+## SIM-based first, network fallback (`silentLogin`)
+
+`@restlink/ue-sdk-web/silent-login` (0.5.0) runs both routes in one call, in a fixed order:
+
+1. **SIM-based (v2).** A GSMA TS.43 temporary token ("operator token") comes from a source the page
+   supplies. The page hands it to the **bank backend** in a request body, and the backend presents it
+   to the gateway itself: JWT bearer grant with `sub=operatortoken:<token>`, or CIBA with
+   `login_hint=operatortoken:<token>` (`NumberVerificationBackend.verifyWithOperatorToken` in
+   [`sdk/bank-backend`](../bank-backend/README.md)). The token is never put in a URL: the deprecated
+   `login_hint=operatortoken:` on `/authorize` is not used.
+2. **Network-based (v1), the fallback.** The silent `prompt=none` navigation of
+   [Step 2](#step-2-connect-the-page-to-the-sdk), unchanged. The page leaves; `callback.html` of
+   [Step 3](#step-3-the-callback-page-and-the-bank-backend) finishes the login as before.
+
+**Where a web page gets an operator token.** A plain browser has none: no browser exposes a SIM
+token to a page (`navigator.getSimToken()` does not exist), and the Digital Credentials route
+(`requestSimCredential`) returns an SD-JWT for an Aggregator, not a bare TS.43 token. A source exists
+only when the page runs inside a container that can ask the operator's entitlement server for one,
+for example an operator or bank app's webview with a native bridge. Without a source the call goes
+straight to v1 and reports `simReason: 'no_token_source'`, so the same page works everywhere.
+
+In `login.js` of Step 2 the silent button calls this instead of `startAuthorization`; `post`, `phone`
+and `finish` are the helpers defined there. `window.bankBridge` stands for whatever the container
+offers; it is not part of this package.
+
+```js
+import { silentLogin, SilentLoginError } from '@restlink/ue-sdk-web/silent-login';
+
+const result = await silentLogin({
+  mode: 'SIM_THEN_NETWORK',                // default; 'NETWORK_ONLY' | 'SIM_ONLY'
+  // Optional. Returns the token or null; `signal` aborts at the budget.
+  operatorTokenSource: window.bankBridge
+    ? ({ signal }) => window.bankBridge.operatorToken({ signal })
+    : null,
+  simBudgetMs: 10000,                      // default 10 s; v1 has its own limits
+  authorization: { bearerPolicy: 'refuse-non-cellular' },   // options of startAuthorization
+  backend: {
+    // v2: the bank presents the token and answers. null = the token could not be redeemed
+    // (expired, used, refused) -> the SDK falls back to v1. A false verdict is an answer.
+    async withOperatorToken(operatorToken) {
+      const a = await post('/api/login/operator-token', { phone: phone(), operatorToken });
+      return a.tokenUnusable ? null : a;
+    },
+    // v1: the request the bank built; keep what the callback page needs before the page leaves.
+    async startNetworkLogin() {
+      const { loginId, authorizeUrl, state } = await post('/api/login/start', { phone: phone() });
+      sessionStorage.setItem('login', JSON.stringify({ loginId, state }));
+      return authorizeUrl;
+    },
+  },
+});
+if (result.path === 'SIM_BASED') finish(result.answer);   // Step 4: the bank's true or false
+// result.path === 'NETWORK': the page is leaving for /authorize; callback.html takes over.
+```
+
+`/api/login/operator-token` is an endpoint the bank adds next to the
+[reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides):
+it calls `verifyWithOperatorToken(operatorToken, phone)` (true / false = the verdict, null = the token
+was unusable), then the SIM Swap check, and answers like `/api/login/complete`, or
+`{"tokenUnusable":true}` for null. The name and the answer shape are the page's choice; only the
+adapter above reads them.
+
+| Outcome | What `silentLogin` does |
+|---|---|
+| source answered a non-blank token, backend answered (true or false) | resolves `{path: 'SIM_BASED', answer, simReason: null}`; v1 never starts |
+| no source | v1; `simReason: 'no_token_source'` |
+| source answered null, blank or not a string | v1; `'no_token'` |
+| source threw or rejected | v1; `'token_source_failed'` (its error is dropped, never carried) |
+| source did not answer within `simBudgetMs` | v1; `'token_source_timeout'` (its signal aborts; a late token is dropped) |
+| backend answered null / undefined | v1; `'token_unusable'` |
+| v1 navigated | resolves `{path: 'NETWORK', navigated: true, simReason}` just before the page leaves |
+| v1 refused before leaving | rejects `SilentLoginError {simReason, networkError}`; nothing navigated |
+| `SIM_ONLY` and v2 failed | rejects `SilentLoginError {simReason, networkError: null}` |
+| backend threw (bank unreachable) | rejects with that error, unchanged: v1 would reach the same backend |
+| the caller's `signal` aborted | rejects with the signal's reason; no fallback, no navigation |
+| broken configuration (unknown mode, missing backend method, budget outside 1..2^31-1 ms, an `authorization.operatorToken`, an unknown `bearerPolicy`) | rejects `TypeError` before anything runs |
+
+`networkError` is `cellular_unavailable` (the browser reports Wi-Fi or ethernet, or an unknown bearer
+under `require-cellular`), `invalid_authorization_request` (the backend's URL breaks a rule of
+`parseAuthorizeUrl`) or `navigation_failed` (the browser refused the navigation). An operator refusal
+such as `access_denied` arrives later, on the callback page, as before. Handle the error like
+`CellularUnavailableError` in Step 2: QR on a computer, OTP otherwise.
+
+Nothing is logged. The error message, `JSON.stringify` of the error and of the result carry codes
+only: never the token, the authorization URL, a code or a state.
 
 ## CAMARA Number Verification v2 (reference)
 

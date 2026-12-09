@@ -356,3 +356,56 @@ Not done, and why:
   C3 input rule ("no control characters, no `<` `>`") may accept. A session whose
   initiator carries one cannot be confirmed on the phone (fail closed); the gateway
   should refuse them at create time too.
+
+## SilentLogin: SIM-based first, network fallback (2026-12-09)
+
+Owner decision of 2026-12-09: the device SDKs support both Number Verification paths and
+try the SIM-based one (v2) first. On Android this is the new `SilentLogin` orchestrator
+(`sdk/ue-android/.../SilentLogin.java`, Java 8, no thread of its own); on the bank side
+`NumberVerificationBackend.verifyWithOperatorToken` (`sdk/bank-backend`).
+
+What it does:
+
+- v2: the app's `OperatorTokenSource` supplies a GSMA TS.43 temporary token; `SilentLogin`
+  hands it to the app's backend adapter (`Backend.withOperatorToken`), and the bank backend
+  presents it with the JWT bearer grant (`sub=operatortoken:<token>`) and calls `/verify`. The device never sends the token to
+  the gateway, so the deprecated `login_hint=operatortoken:` on `/authorize` (section 6) is
+  not used by this flow.
+- v1: `Backend.startNetworkLogin` → `NumberVerification.authorize` over the cellular bearer
+  → `Backend.completeNetworkLogin`. The inner `NumberVerification` is built without a token
+  source, so it cannot fall into the deprecated URL path.
+- Fallback from v2 to v1 only on the five reason codes `no_token_source`, `no_token`,
+  `token_source_failed`, `token_source_timeout`, `token_unusable`. A usable token whose
+  verification is `false` is the answer (path `SIM_BASED`), never a reason to retry over
+  the network. A bank-backend `IOException` ends the call as is.
+- v2 budget 10 s by default (`simBudgetMs`). The source is synchronous and the SDK starts
+  no thread, so it cannot stop a slow source; it measures the call with `System.nanoTime`
+  (through `SdkClock`) and drops a token returned after the budget.
+- Bank side: `verifyWithOperatorToken` returns `null` ("unusable") only when the token
+  grant is refused with a 4xx OAuth error (an invalid grant assertion is `invalid_grant`,
+  RFC 7523 §3.1; the gateway's `TokenResource` answers it for an invalid, expired or spent
+  operator token); a 5xx, a refused `/verify` or a transport error is thrown.
+
+Tests: `SilentLoginTest` 22 (written first; the first run failed to compile with
+"package SilentLogin does not exist"), `NumberVerificationBackendTest` +4 (first run:
+"cannot find symbol" for `verifyWithOperatorToken`). End to end, `scripts/sdk-nv2-e2e.sh`
+cases F (lab operator token → `SIM_BASED`, `/verify` true, the network login never started)
+and G (garbage token → `token_unusable` → network login on the cell bearer → `NETWORK`,
+true), against the packaged dists: ALL OK.
+
+Decisions the shared contract left open:
+
+- v1 error codes set by the SDK (OAuth errors pass through): `cellular_unavailable`,
+  `timeout` (`SocketTimeoutException`), `interrupted`, `network_error` (other transport
+  failures), `invalid_authorize_url` (the backend's URL breaks an `AuthorizeUrl` rule; a
+  `SilentLoginException`, not an `IllegalArgumentException`), `no_answer`
+  (`completeNetworkLogin` returned null — never read as an answer).
+- A source that throws a `RuntimeException` is `token_source_failed`, like an
+  `IOException`. A token is passed to the backend exactly as the source returned it (not
+  trimmed); only a null or all-whitespace token is `no_token`.
+- `verifyWithOperatorToken` treats every 4xx from the token endpoint as "unusable",
+  `invalid_client` and `invalid_dpop_proof` included: the device then runs v1, whose
+  `complete` hits the same client error and surfaces it to the bank.
+
+Still open: a real operator token source on a handset (carrier privileges, section 6), and
+the reference login backend (`sdk/bank-backend/README.md`) has no v2 endpoint yet.

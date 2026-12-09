@@ -520,3 +520,84 @@ Not done, and why:
   bank could open sessions the phones refuse to describe.
 
 Evidence: `node --test` — 157 tests, 157 pass (was 138).
+
+## SIM-based first, network fallback: `silentLogin` (2026-12-09)
+
+Owner decision of 2026-12-09: every device SDK tries the SIM-based route (v2) first and
+falls back to the network-based route (v1). Scope here: a new module `silent-login.js` /
+`.d.ts`, exported as `./silent-login`; `package.json` 0.4.0 → 0.5.0. Nothing else in the
+package changed: `startAuthorization`, `parseAuthorizationCallback` and the deprecated
+`withOperatorToken` behave as before.
+
+**What it does.** `silentLogin({mode, operatorTokenSource, backend, simBudgetMs,
+authorization, signal})`:
+
+- v2: the source (an async function the page supplies) is asked for a GSMA TS.43
+  temporary token within `simBudgetMs` (default 10 s), raced against a signal joined from
+  the caller's signal and the budget (`linkedSignal`); the timer is always cleared. A
+  non-blank token goes to `backend.withOperatorToken(token)`: the bank backend presents
+  it to the gateway (JWT bearer `sub=operatortoken:<token>` or CIBA
+  `login_hint=operatortoken:<token>`, contract B1, `sdk/bank-backend`) and answers with its verdict. `null`/`undefined` means the token could not
+  be redeemed. A false verdict is an answer, not a fallback.
+- v1: `backend.startNetworkLogin()` returns the request the bank built and
+  `startAuthorization(url, authorization)` navigates; the call resolves
+  `{path: 'NETWORK', navigated: true, simReason}` just before the page leaves. The
+  callback page is unchanged.
+- Reasons for moving to v1 (exact strings, shared with the Android and iOS SDKs):
+  `no_token_source`, `no_token`, `token_source_failed`, `token_source_timeout`,
+  `token_unusable`. Nothing else moves the call: a backend exception (the bank is
+  unreachable) and the caller's abort end it as they are.
+- All routes failed: `SilentLoginError {simReason, networkError}`, codes only.
+  `networkError` on the web is one of `cellular_unavailable`,
+  `invalid_authorization_request`, `navigation_failed`; an operator refusal
+  (`access_denied`) still arrives on the callback page, after the navigation.
+
+**Fail closed and privacy.** The token never enters a URL: the orchestrator passes
+`operatorToken: null` to `startAuthorization` and refuses (`TypeError`) an
+`authorization.operatorToken`, so the deprecated `/authorize` hint cannot be reached
+through it. The source's own error is dropped (not kept as `cause`), because a source
+may put anything in its message. Error messages and `JSON.stringify` of results and
+errors carry codes only; an unknown code given to `SilentLoginError` becomes
+`unknown_error`. A configuration mistake (unknown mode, a backend method the mode needs
+missing, a budget outside 1..2^31-1 ms — Node's `setTimeout` turns a longer delay into
+1 ms (`TimeoutOverflowWarning`, seen on Node 26) — or an unknown `bearerPolicy`) is a
+`TypeError` before the source or the backend is called, so it is never reported as a network-based failure after v2 ran.
+
+**What a page can honestly claim.** A plain browser has no operator token to offer
+(section 7, C7: no web API reads a SIM token; the Digital Credentials answer is an
+Aggregator's SD-JWT, not a TS.43 token). The v2 route is therefore only reachable when
+the page runs in a container that supplies a source — an operator or bank app's webview
+with a native bridge. Everywhere else `silentLogin` reports `no_token_source` and runs
+v1, which keeps the limits of section 5: the page cannot pin the radio and does not learn
+the route its request took.
+
+**Decisions the contract left open (web only).**
+
+- Result shape: the SIM-based result also carries `simReason: null`, so every result has
+  the three fields of contract S3; the NETWORK result has no `answer` (the verdict is
+  produced on the callback page).
+- `networkError` codes for the failures that happen before the page leaves are new and
+  web-specific: `invalid_authorization_request` (a `TypeError` from `startAuthorization`)
+  and `navigation_failed` (any other exception of the navigation).
+- The source is called as `source({signal})` and may also return a plain string; a
+  non-string answer counts as `no_token`. A token is trimmed before it reaches the
+  backend, as `withOperatorToken` already did.
+
+Tests: `test/silent-login.test.mjs`, 30 tests, written first and run against a stub that
+exported empty constants (30 of 30 failed, e.g. "Expected values to be strictly
+deep-equal: + {} - {NETWORK_ONLY: …}"); the unknown-`bearerPolicy` row was added later
+and failed ("TypeError expected") before the check was added. The declarations test
+covers `silent-login.js` (4 more checks; they failed until the `.d.ts` and the package
+entry existed). Mock timers prove the default 10 s budget and that no timer survives a
+finished call. Evidence: `node --test` — 205 tests; 204 pass. The one failure is
+`Q7` in `test/qr-hand-off-rules.test.mjs`, which pins the package version at 0.4.0
+(see the list below); with that assertion updated to 0.5.0 all 205 pass.
+
+**Changes needed in files this task does not own.**
+
+- `test/qr-hand-off-rules.test.mjs`, test `Q7`: expect version `0.5.0` (title and
+  assertion), and add `'./silent-login'` to the list of entry points that must stay.
+- `sdk/ue-web/README.md`, the import table at the top and Step 0 ("Package … 0.4.0"):
+  add `@restlink/ue-sdk-web/silent-login` and raise the version.
+- No browser run yet: add to section 11 a webview run with a bridge source (v2 →
+  `SIM_BASED`) and a plain mobile browser run (→ `no_token_source` → v1).

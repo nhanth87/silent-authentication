@@ -26,10 +26,17 @@ SIM Swap, network-based (v1) and SIM-based (v2):
 [Web](ue-web/README.md#build-a-bank-login-app-step-by-step) ·
 backend calls: [bank-backend](bank-backend/README.md).
 
+**Default: SIM-based (v2) first, network-based (v1) as the fallback.** Each device SDK has
+`SilentLogin` (`silentLogin()` on the web): it gets a GSMA TS.43 token from an app-supplied source and
+hands it to the bank backend, which presents it (`verifyWithOperatorToken`); when there is no token or
+the bank says it is unusable, it runs the network-based login by itself. `NETWORK_ONLY` and `SIM_ONLY`
+force one path.
+
 | | Number Verification v2 | SIM Swap v2 |
 |---|---|---|
-| **v1 network-based** (mobile data, silent) | device carries `/authorize` over cellular → backend `complete` → `verify` | backend only: `clientCredentials` → `simSwapCheck(token, number, maxAge)` |
-| **v2 SIM-based** (Wi-Fi, TS.43) | Android/Web: Digital Credentials API (OS sheet) → backend → Aggregator; or backend `jwtBearer`/`ciba` with `operatortoken:`. iOS: only through an operator deliverable | same as v1: no device step |
+| **v2 SIM-based** (TS.43 token, tried first) | token source → backend `verifyWithOperatorToken` (JWT bearer `sub=operatortoken:`). Source: Android an operator-provided `OperatorTokenSource`; iOS the operator's App Clip (`AppClipOperatorTokenSource`); web a native bridge inside the bank's webview | backend only: `clientCredentials` → `simSwapCheck(token, number, maxAge)` |
+| **v1 network-based** (mobile data, silent, the fallback) | device carries `/authorize` over cellular → backend `complete` → `verify` | same: no device step |
+| Also available | Android/Web Digital Credentials API (OS sheet, SD-JWT for an Aggregator) | — |
 
 Rules that hold everywhere: the verdict is what the **backend** gets; the app never receives a
 phone number or a token it could trust; every device failure means "fall back" (v2, QR, OTP,

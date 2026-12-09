@@ -32,6 +32,7 @@ boolean verified = nv.verify(done.token(), claimedNumber);   // or verifyHashed(
 | `clientCredentials(scope)` | `POST /token` `grant_type=client_credentials` with `private_key_jwt`: a 2-legged token that names no user, for SIM Swap with `phoneNumber` in the body |
 | `ciba(loginHint, scope)` | `POST /bc-authorize` with `operatortoken:…`, `ipport:…` or `tel:+…`, then polls `/token` |
 | `jwtBearer(subject, scope)` | `POST /token` `grant_type=jwt-bearer`, assertion `sub=operatortoken:…` |
+| `verifyWithOperatorToken(operatorToken, phoneNumber)` | SIM-based in one call, for the device SDKs' `SilentLogin`: `jwtBearer("operatortoken:" + token, SCOPE_VERIFY)` then `verify`. Returns `TRUE` / `FALSE` (the verdict; a usable token for another number is `FALSE`), or **`null`** when the token grant was refused with a 4xx OAuth error such as `invalid_grant` (expired, spent, unknown token): tell the device "unusable" so it falls back to network-based. A 5xx, a refused `/verify` and a transport error are thrown, never `null` |
 | `verify` / `verifyHashed` | `POST /number-verification/v2/verify` with `phoneNumber`, or `hashedPhoneNumber` = SHA-256 hex of the E.164 number |
 | `devicePhoneNumber` | `GET /number-verification/v2/device-phone-number` |
 | `simSwapCheck(token[, phoneNumber], maxAgeHours)` | `POST /sim-swap/v2/check {maxAge}` (1 to 2400 h) → `swapped`; `phoneNumber` only with a 2-legged token |
@@ -72,15 +73,18 @@ Rules the SDK enforces:
 The device guides ([Android](../ue-android/README.md#build-a-bank-login-app-step-by-step),
 [iOS](../ue-ios/README.md#build-a-bank-login-app-step-by-step),
 [Web](../ue-web/README.md#build-a-bank-login-app-step-by-step)) all talk to **one** bank backend with
-five endpoints. This section is that backend, complete. Both classes below were compiled and run
+six endpoints. The device SDKs try the SIM-based login (v2) first and fall back to the network-based
+login (v1) by themselves; the backend serves both. This section is that backend, complete. Both classes below were compiled and run
 end to end against the packaged Restlink servers: silent login, wrong number, no mobile data, QR
-login with the right and the wrong binding code, and the same login through the HTTP endpoints
-(14 checks, all passing).
+login with the right and the wrong binding code, the same login through the HTTP endpoints, and the
+Android `SilentLogin` with a lab TS.43 token (v2) and with an unusable token falling back to v1
+(16 checks, all passing).
 
 ### The contract the apps and pages use
 
 | Endpoint | Request body | Answer |
 |---|---|---|
+| `POST /api/login/operator-token` | `{"phone":"+251911111111","operatorToken":"…"}` (v2) | as `complete`, or `{"tokenUnusable":true}` when the token could not be used: the device SDK then runs v1 |
 | `POST /api/login/start` | `{"phone":"+251911111111"}` | `{"loginId":"…","authorizeUrl":"https://sas…/authorize?…","state":"…"}` (`state` is for a web callback page; apps ignore it) |
 | `POST /api/login/complete` | `{"loginId":"…","code":"…","state":"…"}` | `{"loginSuccess":true,"session":"…"}` or `{"loginSuccess":false,"reason":"…","next":"OTP"}` |
 | `POST /api/login/failed` | `{"loginId":"…","error":"access_denied"}` | `{"loginSuccess":false,"reason":"access_denied","next":"OTP"}` |
@@ -93,7 +97,12 @@ anything else is `false`. `reason` is for logs and wording, `next` says what to 
 ### How the bank decides true or false
 
 ```
- device SDK caught the redirect ──► code + state ──► POST /api/login/complete
+ v2: device SDK got a TS.43 token ──► POST /api/login/operator-token
+     nv.verifyWithOperatorToken(token, phone)    JWT bearer sub=operatortoken:… then /verify
+        null  ─► {"tokenUnusable":true}         the device falls back to v1
+        false ─► {"loginSuccess":false,"reason":"NUMBER_NOT_VERIFIED","next":"OTP"}
+        true  ─► SIM Swap, as below
+ v1: device SDK caught the redirect ──► code + state ──► POST /api/login/complete
      nv.complete(code, state)                       state taken once (CSRF, replay), PKCE verifier sent
      nv.verify(token, phone)            ──► false ─► {"loginSuccess":false,"reason":"NUMBER_NOT_VERIFIED","next":"OTP"}
         │ true
@@ -166,6 +175,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * The bank's login logic behind four HTTP endpoints (see the README for the JSON):
  *
  * <pre>
+ * POST /api/login/operator-token {phone, operatorToken} -> Outcome, or {tokenUnusable:true} (device then runs v1)
  * POST /api/login/start      {phone}                  -> {loginId, authorizeUrl, state}
  * POST /api/login/complete   {loginId, code, state}   -> Outcome
  * POST /api/login/failed     {loginId, error}         -> Outcome (always FALLBACK)
@@ -246,7 +256,34 @@ public final class LoginService {
         this.tenantApiKey = tenantApiKey;
     }
 
-    // ------------------------------------------------------------ silent login (phone)
+    // ------------------------------------------------------------ SIM-based login (v2, tried first)
+
+    /**
+     * v2: the device SDK obtained a GSMA TS.43 temporary token (on iOS from the operator's App Clip) and
+     * hands it to the bank, which presents it to the gateway (JWT bearer, sub=operatortoken:...).
+     *
+     * @return the outcome, or null when the token could not be used (expired, already used, refused):
+     *         the device SDK then falls back to the network-based login (v1) by itself
+     */
+    public Outcome withOperatorToken(String phoneE164, String operatorToken) {
+        try {
+            Boolean verified = nv.verifyWithOperatorToken(operatorToken, phoneE164);
+            if (verified == null) {
+                return null;                                             // unusable: v1 next
+            }
+            if (!verified) {
+                return Outcome.fallback("NUMBER_NOT_VERIFIED");          // a verdict, not a reason to try v1
+            }
+            return afterVerification(phoneE164);
+        } catch (IOException e) {
+            return Outcome.fallback("SERVICE_UNAVAILABLE");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Outcome.fallback("SERVICE_UNAVAILABLE");
+        }
+    }
+
+    // ------------------------------------------------------------ network-based login (v1, the fallback)
 
     /** Step 1: the app asks to log in; the device SDK runs the URL over mobile data. */
     public Start start(String phoneE164) {
@@ -392,7 +429,7 @@ public final class LoginService {
 
 ### Step 3: the HTTP endpoints (`LoginHttp.java`)
 
-JDK `HttpServer` only, so it runs as it is. In a bank the same five routes go into the existing
+JDK `HttpServer` only, so it runs as it is. In a bank the same six routes go into the existing
 service (Spring, Quarkus, Node), behind TLS and the bank's usual rate limits.
 
 ```java
@@ -411,7 +448,7 @@ import java.util.Map;
 
 /**
  * The HTTP face of {@link LoginService}. JDK HttpServer only, so it runs as is; in a real bank
- * the same five routes go into the existing Spring / Quarkus / Node service, behind TLS.
+ * the same six routes go into the existing Spring / Quarkus / Node service, behind TLS.
  */
 public final class LoginHttp {
 
@@ -424,6 +461,11 @@ public final class LoginHttp {
 
     public HttpServer start(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.createContext("/api/login/operator-token", ex -> handle(ex, body -> {
+            LoginService.Outcome o = login.withOperatorToken(body.path("phone").asText(),
+                    body.path("operatorToken").asText());
+            return o == null ? Map.of("tokenUnusable", true) : o.toJson();
+        }));
         server.createContext("/api/login/start", ex -> handle(ex, body -> {
             LoginService.Start s = login.start(body.path("phone").asText());
             return Map.of("loginId", s.loginId(), "authorizeUrl", s.authorizeUrl(), "state", s.state());

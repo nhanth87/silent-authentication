@@ -2,11 +2,15 @@
  * Silent Auth — Restlink (Ethiopia).
  * E2E: the Android SDK's CAMARA NV v2 flow against the packaged sas-camara +
  * sas-ecs. Runs on the JVM (single-file source launch) inside the private
- * network namespace set up by scripts/sdk-nv2-e2e.sh.
+ * network namespace set up by scripts/sdk-nv2-e2e.sh. Cases F-G drive
+ * SilentLogin (SIM-based first, network fallback) with the shipped
+ * bank-backend-sdk as the bank's server.
  *
  * Copyright (c) 2026 Tran Nhan (nhanth87). All rights reserved.
  */
 
+import et.restlink.nvbackend.Jose;
+import et.restlink.nvbackend.NumberVerificationBackend;
 import et.restlink.uesdk.android.AccessTech;
 import et.restlink.uesdk.android.AuthorizationException;
 import et.restlink.uesdk.android.AuthorizationResult;
@@ -15,11 +19,13 @@ import et.restlink.uesdk.android.CellularRequirement;
 import et.restlink.uesdk.android.CellularUnavailableException;
 import et.restlink.uesdk.android.NumberVerification;
 import et.restlink.uesdk.android.OperatorTokenSource;
+import et.restlink.uesdk.android.SilentLogin;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
@@ -32,11 +38,14 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -215,7 +224,110 @@ public class Nv2AndroidE2E {
         return NumberVerification.builder(null).allowInsecureHttpForLab(true);
     }
 
+    // ------------------------------------------------------------ SilentLogin (F-G)
+
+    /** The client the SilentLogin cases log in as: private_key_jwt, may use the JWT bearer grant. */
+    static final String SILENT_CLIENT = "bank-sl";
+
+    /** Prints the client registration for sas.oauth.clients-json and keeps its private key in {@code dir}. */
+    static void emitClient(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        Jose key = Jose.generate(SILENT_CLIENT + "-1");
+        Files.writeString(dir.resolve(SILENT_CLIENT + ".jwk"), key.privateJwk());
+        System.out.println("{\"client_id\":\"" + SILENT_CLIENT + "\",\"token_endpoint_auth_method\":\"private_key_jwt\","
+                + "\"jwks\":" + key.publicJwks() + ",\"grant_types\":[\"authorization_code\","
+                + "\"urn:ietf:params:oauth:grant-type:jwt-bearer\"],\"redirect_uris\":[\"https://bank.example/cb\"],"
+                + "\"scopes\":[\"number-verification:verify\"],\"purposes\":[\"dpv:FraudPreventionAndDetection\"]}");
+    }
+
+    /** The bank's server, built on bank-backend-sdk. The device reaches /authorize as from the cell. */
+    static NumberVerificationBackend bankServer(Path keys) throws Exception {
+        Jose key = Jose.fromPrivateJwk(Files.readString(keys.resolve(SILENT_CLIENT + ".jwk")));
+        return new NumberVerificationBackend(new NumberVerificationBackend.Config(
+                CAM_AS_SEEN_FROM_CELL + "/authorize", CAM + "/token", CAM + "/bc-authorize",
+                CAM + "/camara", SILENT_CLIENT, "https://bank.example/cb", null, key, null, null));
+    }
+
+    /**
+     * The app's adapter: each operation stands for one call from the app to its
+     * bank server (here in-process). Counts calls so the cases can check the path.
+     */
+    static final class BankAdapter implements SilentLogin.Backend<Boolean> {
+        final NumberVerificationBackend server;
+        final AtomicInteger presented = new AtomicInteger();
+        final AtomicInteger started = new AtomicInteger();
+        final AtomicInteger completed = new AtomicInteger();
+
+        BankAdapter(NumberVerificationBackend server) {
+            this.server = server;
+        }
+
+        @Override
+        public Boolean withOperatorToken(String operatorToken) throws IOException {
+            presented.incrementAndGet();
+            try {
+                return server.verifyWithOperatorToken(operatorToken, MSISDN);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted");
+            }
+        }
+
+        @Override
+        public String startNetworkLogin() {
+            started.incrementAndGet();
+            return server.start("user-silent-login", null).authorizeUrl();
+        }
+
+        @Override
+        public Boolean completeNetworkLogin(String code, String state) throws IOException {
+            completed.incrementAndGet();
+            try {
+                return server.verify(server.complete(code, state).token(), MSISDN);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted");
+            }
+        }
+    }
+
+    static SilentLogin.Builder silentLogin() {
+        return SilentLogin.builder(null).allowInsecureHttpForLab(true)
+                .bearerSource((need, t) -> CellularBearer.fromNetwork(new CellRadio(), AccessTech.LTE));
+    }
+
+    static void silentLoginCases(Path keys) throws Exception {
+        NumberVerificationBackend server = bankServer(keys);
+
+        System.out.println("== F. SilentLogin: lab operator token -> bank backend JWT bearer -> SIM_BASED");
+        BankAdapter f = new BankAdapter(server);
+        SilentLogin.Result<Boolean> rf = silentLogin().operatorTokens(LAB_ENTITLEMENT).build().run(f);
+        check("path SIM_BASED", rf.path() == SilentLogin.Path.SIM_BASED, rf.toString());
+        check("answer true", Boolean.TRUE.equals(rf.answer()), String.valueOf(rf.answer()));
+        check("network login never started", f.started.get() == 0 && f.completed.get() == 0,
+                "started=" + f.started.get());
+
+        System.out.println("== G. SilentLogin: garbage token -> token_unusable -> network login on the cell bearer");
+        BankAdapter g = new BankAdapter(server);
+        SilentLogin.Result<Boolean> rg = silentLogin()
+                .operatorTokens(() -> "not-an-operator-token-" + System.nanoTime()).build().run(g);
+        check("path NETWORK", rg.path() == SilentLogin.Path.NETWORK, rg.toString());
+        check("simReason token_unusable", "token_unusable".equals(rg.simReason()), rg.toString());
+        check("answer true", Boolean.TRUE.equals(rg.answer()), String.valueOf(rg.answer()));
+        check("token presented once, then v1", g.presented.get() == 1 && g.started.get() == 1
+                && g.completed.get() == 1, "presented=" + g.presented.get() + " started=" + g.started.get());
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && "--emit-client".equals(args[0])) {
+            emitClient(Path.of(args[1]));
+            return;
+        }
+        if (args.length != 1) {
+            System.err.println("usage: Nv2AndroidE2E <keys dir> | --emit-client <keys dir>");
+            System.exit(2);
+        }
+        Path keys = Path.of(args[0]);
         System.out.println("== A. network-based: request leaves on the cell bearer 10.20.30.40:55555");
         Pkce pa = Pkce.fresh();
         AuthorizationResult a = sdk()
@@ -271,6 +383,8 @@ public class Nv2AndroidE2E {
         } catch (IllegalArgumentException e) {
             check("prompt=none", true, e.getMessage());
         }
+
+        silentLoginCases(keys);
 
         System.out.println(failures == 0 ? "ALL OK" : failures + " FAILURE(S)");
         System.exit(failures == 0 ? 0 : 1);

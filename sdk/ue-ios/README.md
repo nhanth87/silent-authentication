@@ -10,22 +10,26 @@ timeout. Devices cannot observe the real CGNAT IP/port, so the body carries
 
 ## Build a bank login app, step by step
 
-This guide builds the login of a bank app on iOS with **SwiftUI** and this Swift package. It covers
-Number Verification and SIM Swap, what happens when the silent login fails (OTP), and how the phone
-confirms a sign-in on a computer (QR). The app logic (`BankAPI.swift`, `LoginFlow.swift`) was compiled
+This guide builds the login of a bank app on iOS with **SwiftUI** and this Swift package. The SDK's
+`SilentLogin` runs the **SIM-based** login (v2) **first**: the operator's **App Clip** returns a GSMA TS.43
+token, which the bank presents. It falls back to the **network-based** login (v1, the silent
+`/authorize` over the cellular interface) by itself. The bank runs Number Verification and SIM Swap and
+answers `loginSuccess` true or false. The guide also covers what happens when both fail (OTP) and how the
+phone confirms a sign-in on a computer (QR). The app logic (`BankAPI.swift`, `LoginFlow.swift`) was compiled
 against this package. The SwiftUI files need Apple's SDK and were not compiled here; build them in
 Xcode first. The backend calls were run end to end against the packaged Restlink servers. The sample
 needs **iOS 16** (`NavigationStack`, VisionKit scanner); the SDK itself needs iOS 14.
 
 ```
- SwiftUI screen ──► bank backend ──► Restlink gateway (operator) ──► HLR/HSS
-   │ 1 tap            /api/login/start   builds the authorization URL (PKCE, state)
-   │ 2 SDK  ─────────────────────────►  /authorize over the CELLULAR interface (NWConnection)
-   │ 3 code+state ──► /api/login/complete
-   │                    ├─ /number-verification/v2/verify   true / false
-   │                    └─ /sim-swap/v2/check                true / false
-   │ 4 ◄── {"loginSuccess":true,"session":…} or {"loginSuccess":false,"next":"OTP"}
-   └ 5 false ─► OTP screen      (computer sign-in: the phone scans the QR and confirms)
+ app ─ tap ─► SDK SilentLogin                                         bank backend
+   v2  open the operator's App Clip ─ user is in the App Clip ─ deep link back with a TS.43 token
+       token ───────────────────────────────────► POST /api/login/operator-token
+                                                     JWT bearer sub=operatortoken:… → /verify → /sim-swap
+       ◄── {"loginSuccess":true|false,…}   or {"tokenUnusable":true} / no token ─► v1 below
+   v1  POST /api/login/start ─► authorization URL ─► /authorize over the CELLULAR interface
+       redirect to redirect_uri caught ─► code + state ─► POST /api/login/complete → /verify → /sim-swap
+       ◄── {"loginSuccess":true,"session":…}  or  {"loginSuccess":false,"next":"OTP"}
+   both paths unusable ─► SilentLogin.Failure ─► OTP      (computer sign-in: QR, step 5)
 ```
 
 Who does what: the **app** shows the screen and runs `authorize` over cellular. The **bank backend**
@@ -37,10 +41,11 @@ phone number, a CAMARA token or a verdict it could be tricked into trusting**: o
 
 | | |
 |---|---|
-| Bank backend | the five endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides) |
+| Bank backend | the six endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides) |
 | Gateway values | the operator's Restlink base URL and its `issuer` (discovery document); the app's tenant key for the QR claim |
 | SDK | this package: Xcode → File → Add Package Dependencies… → the repository, product `UESDK` |
-| Capabilities | none for the silent login. `NSCameraUsageDescription` in Info.plist for the QR scanner |
+| Capabilities | Associated Domains with the bank's universal link (the App Clip returns there); `NSCameraUsageDescription` for the QR scanner |
+| v2: the operator's App Clip | shipped by the **operator** (Apple carrier entitlements). It must return a **bare** TS.43 temporary token issued by the operator's entitlement server to the bank's return URL, with the agreed parameter names (`return_uri`, `state`, `token`, `error` by default). Until it exists pass `appClip: nil`: v2 reports `noTokenSource` and v1 runs |
 
 ### Step 1: design the login screen
 
@@ -263,16 +268,25 @@ struct QRScanner: UIViewControllerRepresentable {
 
 ```swift
 import SwiftUI
+import UESDK
 
 @main
 struct BankApp: App {
+    // The operator's App Clip (v2). Agree the URL and the parameter names with the operator;
+    // the return URL is one of this app's universal links (apple-app-site-association).
+    private let appClip = try? AppClipOperatorTokenSource(
+        operatorURL: URL(string: "https://appclip.operator.example.et/nv")!,
+        returnURL: URL(string: "https://bank.example.et/sim-token")!)
+
     var body: some Scene {
         WindowGroup {
             LoginView(model: LoginModel(flow: LoginFlow(
                 bank: BankAPI(baseURL: URL(string: "https://api.bank.example.et")!),
                 sasBaseURL: "https://sas.example.et",        // the operator's Restlink gateway
                 sasIssuer: "https://sas.example.et",         // its discovery "issuer"
-                appTenantKey: "replace-with-the-app-tenant-key")))
+                appTenantKey: "replace-with-the-app-tenant-key",
+                appClip: appClip)))
+                .onOpenURL { url in _ = appClip?.handle(url) }   // the App Clip's callback comes back here
         }
     }
 }
@@ -282,13 +296,17 @@ struct BankApp: App {
 
 | Product | SDK call | Where |
 |---|---|---|
-| Number Verification (network-based, v1) | `NumberVerification(configuration:).authorize(_:)` → `code`, `state` | `LoginFlow.signIn` |
+| Number Verification, SIM-based first (v2), network-based fallback (v1) | `SilentLogin(configuration:).run(backend)` | `LoginFlow.signIn` |
+| — v2 | `AppClipOperatorTokenSource.fetchOperatorToken()` (opens the App Clip, waits for `handle(url)`) → `backend.withOperatorToken` | inside `SilentLogin`; `BankApp` forwards `.onOpenURL` |
+| — v1 | `backend.startNetworkLogin` → `NumberVerification.authorize` → `backend.completeNetworkLogin` | inside `SilentLogin` |
 | SIM Swap | **none on the phone**: the bank backend asks with a 2-legged token and the verified number | backend `simSwapCheck` |
 | Confirm a computer sign-in (QR) | `QrSessionClient.parsePayload`, `initiation(sasBaseUrl:sessionId:apiKey:)`, `claim(…bindingCode:)` | `LoginFlow.initiation`, `LoginFlow.confirm` |
-| SIM-based (v2, Wi-Fi) | an iOS app cannot obtain the token itself; see [SIM-based verification on iOS](#sim-based-verification-on-ios-what-an-app-can-and-cannot-do) | — |
 
-`authorize` sends every hop over an `NWConnection` with `requiredInterfaceType = .cellular`, even
-when Wi-Fi is up, and stops at the bank's `redirect_uri` without loading it. `expectedIssuer` makes
+`SilentLogin` falls back to v1 when there is no App Clip source, the user comes back without a token,
+the 60 s v2 budget runs out, or the bank says the token is unusable; a usable token whose verification
+says "not this number" is the bank's **false**. In v1, `authorize` sends every hop over an
+`NWConnection` with `requiredInterfaceType = .cellular`, even when Wi-Fi is up, and stops at the bank's
+`redirect_uri` without loading it. `expectedIssuer` makes
 it check the `iss` of the redirect (RFC 9207). Errors are short codes (`AuthorizationError.error`),
 never the URL, the code or a number. `LoginFlow.swift`:
 
@@ -303,27 +321,39 @@ struct LoginFlow {
     let sasIssuer: String           // the gateway's discovery "issuer"
     let appTenantKey: String?       // the app's own tenant key (QR operations only)
 
-    /// Silent login: bank start → SDK over cellular → bank complete. Returns the bank's answer.
+    /// The operator's App Clip as the SIM-based (v2) token source; nil until the operator ships one.
+    let appClip: AppClipOperatorTokenSource?
+
+    /// Sign-in: SIM-based (v2, the operator's App Clip) first, network-based (v1) as the fallback.
+    /// The bank backend runs Number Verification and SIM Swap and decides.
     func signIn(phone: String) async -> LoginAnswerOrError {
-        let start: LoginStart
+        var configuration = SilentLogin.Configuration()           // mode .simThenNetwork by default
+        configuration.operatorTokens = appClip                    // nil: v2 reports noTokenSource, v1 runs
+        configuration.simBudget = 60                              // the user is in the App Clip meanwhile
+        configuration.network.requirement = .cellular             // v1: .cellular4GPlus refuses 2G/3G
+        configuration.network.expectedIssuer = sasIssuer          // v1: RFC 9207 check of the redirect
+        var loginId: String?
+        let backend = SilentLogin.Backend<LoginAnswer>(
+            withOperatorToken: { token in                         // v2: the bank presents the token
+                try await bank.operatorToken(phone: phone, token: token)
+            },
+            startNetworkLogin: {                                  // v1: the bank builds the URL
+                let start = try await bank.start(phone: phone)
+                loginId = start.loginId
+                return start.authorizeUrl
+            },
+            completeNetworkLogin: { code, state in                // v1: the redirect's code and state
+                try await bank.complete(loginId: loginId ?? "", code: code, state: state)
+            })
         do {
-            start = try await bank.start(phone: phone)                     // 1. PKCE, state at the bank
-        } catch {
-            return .unavailable
-        }
-        var configuration = NumberVerification.Configuration()
-        configuration.requirement = .cellular                              // .cellular4GPlus to refuse 2G/3G
-        configuration.expectedIssuer = sasIssuer                           // RFC 9207 check
-        do {
-            let r = try await NumberVerification(configuration: configuration)
-                .authorize(start.authorizeUrl)                             // 2. over the cellular interface
-            let answer = try await bank.complete(loginId: start.loginId,   // 3. verify + SIM swap at the bank
-                                                 code: r.code, state: r.state)
-            return .answer(answer)                                         // 4. loginSuccess true / false
-        } catch {
-            let code = Self.code(of: error)
-            _ = try? await bank.failed(loginId: start.loginId, error: code) // the login id is spent
+            let r = try await SilentLogin(configuration: configuration).run(backend)
+            return .answer(r.answer)                              // loginSuccess true / false
+        } catch let f as SilentLogin.Failure {                    // no path could prove the line
+            let code = f.networkError ?? "device_error"
+            if let id = loginId { _ = try? await bank.failed(loginId: id, error: code) }
             return .deviceFailed(code)
+        } catch {
+            return .unavailable                                   // the bank backend could not be reached
         }
     }
 
@@ -366,8 +396,12 @@ enum LoginAnswerOrError {
 
 ### Step 3: connect to the bank backend, and where the result comes from
 
-The "callback" is the redirect to the bank's registered `redirect_uri`, which the SDK catches. Its
-`code` and `state` are what `authorize` returns. The app sends them to its backend at once:
+**v2:** `POST /api/login/operator-token {phone, operatorToken}` → the bank calls
+`nv.verifyWithOperatorToken(token, phone)` (JWT bearer `sub=operatortoken:`, then `/verify`) and answers
+`loginSuccess`, or `{"tokenUnusable":true}` and the SDK runs v1.
+
+**v1:** the "callback" is the redirect to the bank's registered `redirect_uri`, which the SDK catches.
+Its `code` and `state` go to the backend at once:
 
 1. `POST /api/login/start {"phone":"+2519…"}` → `{loginId, authorizeUrl, state}` (the app ignores
    `state`: the SDK checks it).
@@ -391,6 +425,7 @@ struct LoginAnswer: Decodable {
     let session: String?        // the bank's own session token (store it in the Keychain)
     let reason: String?         // NUMBER_NOT_VERIFIED, SIM_SWAPPED, access_denied, …
     let next: String?           // what to offer instead: "OTP"
+    let tokenUnusable: Bool     // v2 only: the token could not be used, the SDK falls back to v1
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -399,9 +434,10 @@ struct LoginAnswer: Decodable {
         session = try? c.decode(String.self, forKey: .session)
         reason = try? c.decode(String.self, forKey: .reason)
         next = try? c.decode(String.self, forKey: .next)
+        tokenUnusable = (try? c.decode(Bool.self, forKey: .tokenUnusable)) ?? false
     }
 
-    private enum CodingKeys: String, CodingKey { case loginSuccess, session, reason, next }
+    private enum CodingKeys: String, CodingKey { case loginSuccess, session, reason, next, tokenUnusable }
 }
 
 struct LoginStart: Decodable {
@@ -412,6 +448,12 @@ struct LoginStart: Decodable {
 /// The app's calls to ITS OWN bank backend. The app never calls the operator's CAMARA APIs.
 struct BankAPI {
     let baseURL: URL                                  // e.g. https://api.bank.example.et
+
+    /// v2: POST /api/login/operator-token → the answer, or nil when the token was unusable.
+    func operatorToken(phone: String, token: String) async throws -> LoginAnswer? {
+        let a: LoginAnswer = try await post("/api/login/operator-token", ["phone": phone, "operatorToken": token])
+        return a.tokenUnusable ? nil : a
+    }
 
     /// POST /api/login/start → {loginId, authorizeUrl}
     func start(phone: String) async throws -> LoginStart {
@@ -487,10 +529,127 @@ so that it can be rotated without touching the bank's server key.
 1. Lab: run the reference backend against the packaged Restlink servers (`docs/BUILD.md`).
 2. On an iPhone with the operator's SIM: Wi-Fi on and mobile data on → silent login succeeds. Mobile
    data off → OTP. Another number → OTP. iCloud Private Relay or a VPN on → OTP (by design).
-3. QR: the bank's web login on a computer, scan, type the two digits, "Yes" → the computer is signed
+3. With the operator's App Clip: Wi-Fi only → the App Clip opens, comes back, v2 signs in
+   (`path simBased`). Close the App Clip without finishing → after 60 s, v1 (`tokenSourceTimeout`).
+4. QR: the bank's web login on a computer, scan, type the two digits, "Yes" → the computer is signed
    in. Wrong code → refused. "No" → nothing is sent.
-4. Production values: the real gateway URL and issuer, the app tenant key, `expectedIssuer` set,
+5. Production values: the real gateway URL and issuer, the app tenant key, `expectedIssuer` set,
    `allowInsecureHTTPForLab` off.
+
+## SIM-based first, network fallback (SilentLogin, App Clip)
+
+`SilentLogin` runs one login that tries CAMARA Number Verification **SIM-based (v2)** first and
+**network-based (v1)** second. SIM-based means a GSMA TS.43 temporary token ("operator token"): the
+app gets it, hands it to the **bank backend**, and the backend presents it to the gateway (JWT bearer
+`sub=operatortoken:<token>` or CIBA `login_hint=operatortoken:<token>`). The token never goes into a
+URL the device sends. Network-based is the silent `/authorize` over mobile data from the guide above.
+
+```
+ mode SIM_THEN_NETWORK (default)
+   token source set? ─► fetchOperatorToken() within simBudget (60 s) ─► non-blank?
+     ─► backend.withOperatorToken(token) ─► answer ........................... path SIM_BASED
+   no source / no token / source threw / budget over / backend says "unusable"
+     ─► backend.startNetworkLogin() ─► NumberVerification.authorize(url) over cellular
+     ─► backend.completeNetworkLogin(code, state) ─► answer ........ path NETWORK (+ simReason)
+   network path failed ─► SilentLogin.Failure(simReason, networkError) ─► OTP / passkey
+ NETWORK_ONLY: the source is never asked.   SIM_ONLY: the network path never runs.
+```
+
+```swift
+import UESDK
+
+let tokens = try AppClipOperatorTokenSource(
+    operatorURL: URL(string: "https://clip.operator.example/nv?channel=bank")!,   // from the operator
+    returnURL: URL(string: "https://bank.example/silent-auth/return")!)          // the bank app's universal link
+
+var configuration = SilentLogin.Configuration()          // mode .simThenNetwork, simBudget 60 s
+configuration.operatorTokens = tokens
+configuration.network.requirement = .cellular
+configuration.network.expectedIssuer = "https://sas.example.et"
+
+let backend = SilentLogin.Backend<LoginAnswer>(
+    withOperatorToken: { token in try await bankAPI.loginWithOperatorToken(token) },  // nil = unusable
+    startNetworkLogin: { try await bankAPI.startLogin(phone: phone).authorizationUrl },
+    completeNetworkLogin: { code, state in try await bankAPI.completeLogin(code: code, state: state) })
+
+do {
+    let result = try await SilentLogin(configuration: configuration).run(backend)
+    show(result.answer)                       // the bank's loginSuccess; result.path says which way
+} catch let failed as SilentLogin.Failure {
+    offerOTP(sim: failed.simReason?.rawValue, network: failed.networkError)
+} catch {
+    offerOTP(sim: nil, network: "bank_unreachable")   // the bank backend threw: no fallback
+}
+```
+
+And in the SwiftUI app, hand every incoming URL to the source:
+
+```swift
+WindowGroup { LoginView() }
+    .onOpenURL { _ = tokens.handle($0) }
+    .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+        if let url = activity.webpageURL { _ = tokens.handle(url) }
+    }
+```
+
+**The backend adapter.** `Backend` is a struct of three closures, generic in the bank's answer, so the
+app wires the client it already has without declaring a conforming type. `withOperatorToken` returns
+the bank's answer — a `false` verdict ("not this number") is an answer and ends the call on the
+SIM-based path — or **nil when the token could not be redeemed** (expired, already used, refused by the
+gateway); only nil starts the network path. On the reference backend this is
+`NumberVerificationBackend.verifyWithOperatorToken(token, phone)` (`sdk/bank-backend`), which answers
+`null` for an unusable token. A thrown error from any of the three closures ends the call with that
+error, unchanged: the network path would need the same backend. `Answer` must not be optional.
+
+**Reason codes.** `result.simReason` / `Failure.simReason` (same strings in every SDK):
+
+| Code | Meaning |
+|---|---|
+| `no_token_source` | no `operatorTokens` configured |
+| `no_token` | the source returned nil or a blank token (on iOS: the App Clip answered `error`, or iOS could not open the operator URL) |
+| `token_source_failed` | the source threw |
+| `token_source_timeout` | no answer within `simBudget` (on iOS also: the user came back without the App Clip returning); the source is cancelled and a late token dropped, even if it ignores cancellation |
+| `token_unusable` | the bank backend could not redeem the token |
+
+`Failure.networkError` is the network path's code, the same strings as the Android SDK:
+`cellular_unavailable`, `timeout` (the network path's 15 s budget ran out), `invalid_authorize_url`
+(the backend's URL breaks a request rule), `network_error` (any other transport failure), or the
+authorization server's code unchanged (`access_denied`, `login_required`, `invalid_state`,
+`invalid_issuer`, `invalid_response`, …); nil in `SIM_ONLY`. Android's `no_answer` (the backend's
+completion returned nothing) cannot happen here: `completeNetworkLogin` returns a non-optional
+`Answer`. The token reaches `withOperatorToken` exactly as the source returned it (blank means
+`no_token`; it is not trimmed).
+`simReason` is nil in `NETWORK_ONLY`. Cancelling the task ends the call with `CancellationError`, never
+with the other path. `configuration.network.operatorTokens` is ignored: the network path never sends a
+token of its own. Nothing is logged; `description` and `Mirror` of `Result` and `Failure` carry the path
+and the codes only — no token, code, state or answer.
+
+### The operator's App Clip (`AppClipOperatorTokenSource`)
+
+On iOS the token can only come from the **operator**:
+
+- **Who ships it.** The operator, as an App Clip inside its own app, with Apple carrier entitlements
+  that let it ask the operator's entitlement server for a token (iOS 18.6 or later in the one published
+  implementation). The bank ships nothing of it; nothing in this package obtains a token by itself.
+- **What it must return.** A **bare** TS.43 temporary token issued by the operator's entitlement
+  server, which the bank backend presents as `operatortoken:<token>`. Not a token encrypted for an
+  aggregator: the gateway cannot redeem that one and the call ends `token_unusable`.
+- **The exchange.** The source opens `operatorURL` with `return_uri=<returnURL>&state=<random>`
+  appended (the operator URL's own query is kept, everything percent-encoded; `state` is 32 random
+  bytes, base64url, new per call). The App Clip returns to `returnURL` with the same `state` and
+  `token=<token>`, or with `error=<code>`. Agree the four names with the operator; the defaults are
+  `return_uri`, `state`, `token`, `error` (`ParameterNames`).
+- **What is accepted.** `handle(_:)` takes only a URL with `returnURL`'s scheme, host and path whose
+  `state` equals the pending one (compared in constant time) and whose token is non-blank and at most
+  4096 bytes. An `error` parameter ends the request with nil. A repeated `state` or `token`, a wrong
+  state, host or path, or a missing token returns false and changes nothing. One request at a time: a
+  new fetch ends the previous one with nil, and a cancelled one takes no late callback.
+- **Not silent.** The user leaves the bank app for the App Clip card and comes back through the
+  universal link. That is why `simBudget` is 60 s on iOS. Both URLs must be https; `returnURL` must be
+  a universal link of the bank app (its AASA file must list the path).
+- **Not proven.** No operator App Clip exists for this project yet, and the `UIApplication.open`
+  default and the round trip have not run on a device. The logic is tested on Linux with an injected
+  `open`.
 
 ## CAMARA Number Verification v2 (reference)
 
@@ -554,10 +713,11 @@ how the app gets that token is out of scope of the API. On iOS, today:
 |---|---|
 | **A third-party app cannot get the token by itself.** | Apple's CoreTelephony reference lists no call that runs EAP-AKA against the SIM, talks to an entitlement server, or returns a TS.43 / operator token. CAMARA's own guide for obtaining the token is scoped to Android. |
 | **What exists is an operator deliverable.** | The one published iOS implementation (Aduna) needs iOS 18.6 or later, an **operator** app holding Apple carrier entitlements, and an App Clip inside that app; the bank's app opens the operator's link, the user leaves the app, and control comes back through a deep link. It is not silent. |
-| **What this SDK offers.** | The seam only: `OperatorTokenSource`. If the operator gives your app a token by some channel, return it there and the SDK sends it as `login_hint=operatortoken:…` to the Restlink gateway, which accepts that form. Nothing in this package obtains a token, and nothing should be added until an operator names the channel. |
-| **What to build on meanwhile.** | The network-based path above, with OTP / passkey as the fallback. Expect it to fail, by design, on Wi-Fi-only devices, with mobile data off, behind iCloud Private Relay or a VPN, and when the number typed belongs to the other SIM. |
+| **What this SDK offers (2026-12-09).** | `AppClipOperatorTokenSource`: opens the operator's App Clip URL with a return URI and a random `state`, and takes the token back from the bank app's universal link (`handle(_:)`). `SilentLogin` gives that token to the **bank backend**, which presents it to the gateway (JWT bearer or CIBA); the device never puts it in a URL. The operator must build the App Clip and return a bare TS.43 temporary token; until one does, the source has nothing to open. The older seam (`NumberVerification.Configuration.operatorTokens`, `login_hint=operatortoken:` on `/authorize`) stays deprecated. See "SIM-based first, network fallback" above. |
+| **What to build on meanwhile.** | `SilentLogin` with mode `.networkOnly`, or `.simThenNetwork` with no token source (it falls back at once, `no_token_source`), and OTP / passkey as the fallback. The network path is expected to fail, by design, on Wi-Fi-only devices, with mobile data off, behind iCloud Private Relay or a VPN, and when the number typed belongs to the other SIM. |
 
-Sources and the exact wording of each claim are in section 6 of the audit.
+Sources and the exact wording of each claim are in section 6 of the audit; what was added on
+2026-12-09 is in its last section.
 
 ### Hardening of the authorization path (2026-12-10)
 

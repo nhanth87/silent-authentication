@@ -222,14 +222,14 @@ test('Q6: the poll deadline is read from the clock seam', async () => {
 
 // ------------------------------------------------------------------ Q7 entry
 
-test('Q7: ./server re-exports the server-side clients; the package is 0.4.0', async () => {
+test('Q7: ./server re-exports the server-side clients; the package is 0.5.0', async () => {
   const server = await import('../src/server.js');
   assert.equal(server.QrSessionClient, QrSessionClient);
   assert.equal(server.SessionTupleClient, SessionTupleClient);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.version, '0.5.0');
   assert.deepEqual(pkg.exports['./server'], { types: './src/server.d.ts', default: './src/server.js' });
-  for (const kept of ['.', './qr-session', './number-verification', './hand-off', './digital-credential']) {
+  for (const kept of ['.', './qr-session', './number-verification', './hand-off', './digital-credential', './silent-login']) {
     assert.ok(pkg.exports[kept], `entry point ${kept} must stay`);
   }
 });

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CAMARA NV v2 device SDKs end to end against the PACKAGED dists.
 #
-#   ./scripts/sdk-nv2-e2e.sh            # needs dist/ + dist-ecs/ + ue-sdk-android built
+#   ./scripts/sdk-nv2-e2e.sh            # needs dist/ + dist-ecs/ + ue-sdk-android
+#                                       # and bank-backend-sdk compiled (target/classes)
 #
 # Runs in a private user + network namespace (no root, no port clash with
 # anything else on the host). Inside it, lo also carries 10.20.30.40 — the
@@ -9,7 +10,9 @@
 # 10.20.30.40:55555 stands in for the cellular bearer and sas-camara identifies
 # the subscriber from the CONNECTION source (trust-src-header is forced off).
 #
-#   Android SDK (JVM): scripts/sdk-e2e/Nv2AndroidE2E.java   cases A-E
+#   Android SDK (JVM): scripts/sdk-e2e/Nv2AndroidE2E.java   cases A-G
+#                      (F-G: SilentLogin, SIM-based first, bank-backend-sdk
+#                      presenting the operator token over the JWT bearer grant)
 #   Web SDK (node):    scripts/sdk-e2e/nv2-web-e2e.mjs      cases A-D
 # The iOS SDK has no runtime here (Network.framework is Apple-only); its unit
 # tests run on Linux with `swift test` (see sdk/ue-ios/README.md).
@@ -26,7 +29,11 @@ mkdir -p "$LOGS"
 JAVA_HOME="${JAVA_HOME:-$HOME/.local/share/mise/installs/java/zulu-25}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 
-CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:openid:params:grant-type:ciba"],"redirect_uris":["https://bank.example/cb"],"scopes":["number-verification:verify","sim-swap:check"],"purposes":["dpv:FraudPreventionAndDetection"]}]}'
+CP="$ROOT/sdk/ue-android/target/classes:$ROOT/sdk/bank-backend/target/classes"
+ANDROID_E2E="$ROOT/scripts/sdk-e2e/Nv2AndroidE2E.java"
+# bank-sl: the SilentLogin cases' client (private_key_jwt, JWT bearer grant); its key stays under $LOGS/keys
+SILENT_CLIENT=$(java -cp "$CP" "$ANDROID_E2E" --emit-client "$LOGS/keys") || { echo "cannot generate the client key"; exit 2; }
+CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:openid:params:grant-type:ciba"],"redirect_uris":["https://bank.example/cb"],"scopes":["number-verification:verify","sim-swap:check"],"purposes":["dpv:FraudPreventionAndDetection"]},'"$SILENT_CLIENT"']}'
 
 pids=()
 cleanup() {
@@ -55,7 +62,7 @@ up http://127.0.0.1:8085/camara/health
 
 rc=0
 echo "######## Android SDK (ue-sdk-android on the JVM)"
-java -cp "$ROOT/sdk/ue-android/target/classes" "$ROOT/scripts/sdk-e2e/Nv2AndroidE2E.java" || rc=1
+java -cp "$CP" "$ANDROID_E2E" "$LOGS/keys" || rc=1
 echo
 echo "######## Web SDK (ue-sdk-web on node)"
 node "$ROOT/scripts/sdk-e2e/nv2-web-e2e.mjs" || rc=1

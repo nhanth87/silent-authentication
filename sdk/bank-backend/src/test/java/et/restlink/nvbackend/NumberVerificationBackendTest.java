@@ -51,13 +51,16 @@ class NumberVerificationBackendTest {
     private String simSwapAnswer = "{\"swapped\":false}";
     private int simSwapStatus = 200;
     private String dateAnswer = "{\"latestSimChange\":\"2026-10-20T08:15:00Z\",\"monitoredPeriod\":120}";
+    private int tokenStatus = 200;
+    private String tokenAnswer;
 
     @BeforeEach
     void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/token", ex -> {
             record(ex);
-            reply(ex, 200, "{\"access_token\":\"at-1\",\"token_type\":\"" + tokenType
+            reply(ex, tokenStatus, tokenAnswer != null ? tokenAnswer
+                    : "{\"access_token\":\"at-1\",\"token_type\":\"" + tokenType
                     + "\",\"expires_in\":300,\"scope\":\"number-verification:verify\"}");
         });
         server.createContext("/bc-authorize", ex -> {
@@ -338,6 +341,65 @@ class NumberVerificationBackendTest {
         assertEquals("operatortoken:tk2", a.get("sub"));
         assertEquals("dpv:FraudPreventionAndDetection number-verification:verify", a.get("scope"));
         assertNull(forms.get(2).get("client_assertion"), "the grant assertion is the client auth");
+    }
+
+    // ------------------------------------------------------------ SIM-based, backend-presented
+
+    @Test
+    void verifyWithOperatorTokenPresentsTheTokenAsTheJwtBearerSubject() throws Exception {
+        NumberVerificationBackend nv = backend(Jose.generate("k1"), null, new PendingAuthorizations());
+        assertEquals(Boolean.TRUE, nv.verifyWithOperatorToken("tk-sim", "+251911111111"));
+        assertEquals(NumberVerificationBackend.JWT_BEARER_GRANT, forms.get(0).get("grant_type"));
+        Map<String, String> a = claims(forms.get(0).get("assertion"));
+        assertEquals("operatortoken:tk-sim", a.get("sub"));
+        assertEquals("dpv:FraudPreventionAndDetection " + NumberVerificationBackend.SCOPE_VERIFY, a.get("scope"));
+        assertEquals("Bearer at-1", headers.get(1).get("authorization"));
+        assertEquals("{\"phoneNumber\":\"+251911111111\"}", forms.get(1).get(":body"));
+
+        verifyAnswer = "{\"devicePhoneNumberVerified\":false}";
+        assertEquals(Boolean.FALSE, nv.verifyWithOperatorToken("tk-sim-2", "+251922222222"),
+                "a usable token for another number is the false verdict, not unusable");
+    }
+
+    @Test
+    void anOperatorTokenTheGatewayRefusesIsUnusable() throws Exception {
+        NumberVerificationBackend nv = backend(Jose.generate("k1"), null, new PendingAuthorizations());
+        tokenStatus = 400;
+        tokenAnswer = "{\"error\":\"invalid_grant\",\"error_description\":\"operator token is invalid\"}";
+        assertNull(nv.verifyWithOperatorToken("tk-spent", "+251911111111"));
+        tokenAnswer = "{\"error\":\"access_denied\"}";
+        tokenStatus = 403;
+        assertNull(nv.verifyWithOperatorToken("tk-spent", "+251911111111"));
+        assertEquals(2, forms.size(), "no /verify call without a token");
+    }
+
+    @Test
+    void aGatewayFaultOrATransportErrorIsNotUnusable() throws Exception {
+        NumberVerificationBackend nv = backend(Jose.generate("k1"), null, new PendingAuthorizations());
+        tokenStatus = 503;
+        tokenAnswer = "{\"error\":\"temporarily_unavailable\"}";
+        NvApiException down = assertThrows(NvApiException.class,
+                () -> nv.verifyWithOperatorToken("tk", "+251911111111"));
+        assertEquals("temporarily_unavailable", down.code());
+
+        tokenStatus = 200;
+        tokenAnswer = null;
+        verifyStatus = 401;
+        verifyAnswer = "{\"status\":401,\"code\":\"UNAUTHENTICATED\",\"message\":\"x\"}";
+        assertThrows(NvApiException.class, () -> nv.verifyWithOperatorToken("tk", "+251911111111"),
+                "a refused /verify is an error, never null");
+
+        server.stop(0);
+        assertThrows(IOException.class, () -> nv.verifyWithOperatorToken("tk", "+251911111111"));
+    }
+
+    @Test
+    void verifyWithOperatorTokenRefusesBlankInput() {
+        NumberVerificationBackend nv = backend(Jose.generate("k1"), null, new PendingAuthorizations());
+        assertThrows(IllegalArgumentException.class, () -> nv.verifyWithOperatorToken(" ", "+251911111111"));
+        assertThrows(IllegalArgumentException.class, () -> nv.verifyWithOperatorToken(null, "+251911111111"));
+        assertThrows(IllegalArgumentException.class, () -> nv.verifyWithOperatorToken("tk", null));
+        assertTrue(forms.isEmpty());
     }
 
     @Test
