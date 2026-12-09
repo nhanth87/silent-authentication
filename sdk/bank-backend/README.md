@@ -74,7 +74,9 @@ The device guides ([Android](../ue-android/README.md#build-a-bank-login-app-step
 [iOS](../ue-ios/README.md#build-a-bank-login-app-step-by-step),
 [Web](../ue-web/README.md#build-a-bank-login-app-step-by-step)) all talk to **one** bank backend with
 six endpoints. The device SDKs try the SIM-based login (v2) first and fall back to the network-based
-login (v1) by themselves; the backend serves both. This section is that backend, complete. Both classes below were compiled and run
+login (v1) by themselves; the backend serves both. The two classes are in the repository as
+[`scripts/sdk-e2e/login-backend/`](../../scripts/sdk-e2e/login-backend/com/bank/login), and
+`scripts/login-backend-e2e.sh` runs them end to end. This section is that backend, complete. Both classes below were compiled and run
 end to end against the packaged Restlink servers: silent login, wrong number, no mobile data, QR
 login with the right and the wrong binding code, the same login through the HTTP endpoints, and the
 Android `SilentLogin` with a lab TS.43 token (v2) and with an unusable token falling back to v1
