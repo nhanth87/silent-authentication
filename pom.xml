@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>et.restlink</groupId>
+  <artifactId>sas-core</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <name>sas-core</name>
+  <description>Silent Auth SAS multi-module. Two runnable micro-jainslee binaries:
+    sas-host (sas-camara: CAMARA NV / SIM Swap / OTP-SMS + OAuth AS) and sas-ecs-host
+    (sas-ecs: GSMA TS.43 entitlement server, EAP-AKA over MAP/Diameter). Shared
+    libraries: sas-common, sas-token (operator token profile), sas-operator-adapter (MAP/SWx
+    RAs); CAMARA library sas-api; entitlement library sas-entitlement.</description>
+
+  <licenses>
+    <license>
+      <name>GNU Affero General Public License v3.0 or later (Community edition)</name>
+      <url>https://www.gnu.org/licenses/agpl-3.0.html</url>
+      <distribution>manual</distribution>
+      <comments>Dual licensed work; SPDX expression:
+        AGPL-3.0-or-later OR LicenseRef-Silent-Auth-Operator-1.0. This entry is
+        the AGPL Community grant only: copyleft, and AGPL section 13 also covers
+        serving the software over a network. Production rights without copyleft,
+        private builds, a permissive client option and L1/L2 SLA come from the
+        proprietary Operator license held by the copyright owner; see LICENSE.md.
+      </comments>
+    </license>
+  </licenses>
+
+  <modules>
+    <module>sas-common</module>
+    <module>sas-token</module>
+    <module>sas-subscriber-api</module>
+    <module>sas-operator-adapter</module>
+    <module>sas-api</module>
+    <module>sas-entitlement</module>
+    <module>sas-subscriber-exposure</module>
+    <module>sas-host</module>
+    <module>sas-ecs-host</module>
+  </modules>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.release>25</maven.compiler.release>
+    <quarkus.platform.version>3.40.1.2</quarkus.platform.version>
+    <microjainslee.version>1.2.4-SNAPSHOT</microjainslee.version>
+    <surefire.version>3.5.4</surefire.version>
+    <compiler.plugin.version>3.14.0</compiler.plugin.version>
+    <log4j2.version>2.26.1</log4j2.version>
+    <jss7.version>9.2.14-j25</jss7.version>
+    <!-- Keep in step with jSS7 9.2.14-j25 / micro-jainslee ra-jss7. 2.27.33 fixes the SCTP RESTART
+         race, 2.27.34 the M3UA message dropped on a full send buffer, 2.27.35 the receive window
+         stuck at 128 KiB on accepted associations. -->
+    <sctp.version>2.27.35</sctp.version>
+    <corsac-diameter.version>10.0.0-41-SNAPSHOT</corsac-diameter.version>
+    <nimbus-jose.version>10.9.1</nimbus-jose.version>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <!-- Workspace mandate: log4j-bom BEFORE quarkus-bom, so log4j-api, -core and the
+           bridges share one version whatever micro-jainslee or Quarkus pin. A mixed
+           api 2.26 / core 2.23 classpath fails in ThreadContextDataInjector. -->
+      <dependency>
+        <groupId>org.apache.logging.log4j</groupId>
+        <artifactId>log4j-bom</artifactId>
+        <version>${log4j2.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>io.quarkus.platform</groupId>
+        <artifactId>quarkus-bom</artifactId>
+        <version>${quarkus.platform.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.nimbusds</groupId>
+        <artifactId>nimbus-jose-jwt</artifactId>
+        <version>${nimbus-jose.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-common</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-operator-adapter</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-token</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-subscriber-api</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-api</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-entitlement</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>et.restlink</groupId>
+        <artifactId>sas-subscriber-exposure</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.microjainslee</groupId>
+        <artifactId>jainslee-api</artifactId>
+        <version>${microjainslee.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.microjainslee</groupId>
+        <artifactId>jainslee-core</artifactId>
+        <version>${microjainslee.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.microjainslee</groupId>
+        <artifactId>jainslee-apt</artifactId>
+        <version>${microjainslee.version}</version>
+        <optional>true</optional>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <version>${compiler.plugin.version}</version>
+          <configuration>
+            <release>25</release>
+            <annotationProcessorPaths>
+              <path>
+                <groupId>com.microjainslee</groupId>
+                <artifactId>jainslee-api</artifactId>
+                <version>${microjainslee.version}</version>
+              </path>
+              <path>
+                <groupId>com.microjainslee</groupId>
+                <artifactId>jainslee-apt</artifactId>
+                <version>${microjainslee.version}</version>
+              </path>
+              <path>
+                <groupId>org.apache.logging.log4j</groupId>
+                <artifactId>log4j-api</artifactId>
+                <version>${log4j2.version}</version>
+              </path>
+              <path>
+                <groupId>org.apache.logging.log4j</groupId>
+                <artifactId>log4j-core</artifactId>
+                <version>${log4j2.version}</version>
+              </path>
+            </annotationProcessorPaths>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <version>${surefire.version}</version>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+</project>

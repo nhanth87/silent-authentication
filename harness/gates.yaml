@@ -1,0 +1,759 @@
+# Hardness gates — Silent Auth SAS (single source of truth)
+
+harness: sas-hardness
+target: Silent Auth SAS verifier (Resolver + Verifier + Policy)
+canonical_tree: worktrees/silent-authentication/main
+runner: harness/run_hardness.py
+spec_notes: docs/research/3gpp-spec-reference-index.md
+coverage: docs/design/3gpp-spec-coverage.md
+fsm: docs/design/silent-auth-standard-flow.md
+
+# Budgets (design, dialog-anchor). Every stage timeout < total budget.
+budgets:
+  resolver_ms: 300
+  map_ms: 2000
+  diameter_ms: 2000
+  total_ms: 3000
+
+# Each gate maps to a checker in run_hardness.py (check: key).
+gates:
+  - id: H1
+    title: Resolver→Verifier hand-off, one PSI probe
+    spec: ["TS 29.002"]
+    clause: provideSubscriberInfo (op 70)
+    rule: IP:port:ts → MSISDN/IMSI, then exactly one PSI probe
+    check: mapping_present
+    expect: { key: "reachable_2g3g" }
+
+  - id: H2
+    title: No interconnect ATI
+    spec: ["TS 29.002", "FS.11"]
+    clause: anyTimeInterrogation (op 71) — Category 1
+    rule: ATI targets own HLR only, never interconnect
+    check: flag
+    expect: { key: "no_interconnect_ati", value: true }
+
+  - id: H3
+    title: SIM-swap freshness — 2G/3G
+    spec: ["TS 29.002"]
+    clause: sendAuthenticationInfo (op 56)
+    rule: last-seen auth-vector set vs new set ⇒ swap flag
+    check: mapping_present
+    expect: { key: "fresh_2g3g" }
+
+  - id: H4
+    title: SIM-swap freshness — LTE
+    spec: ["TS 29.328", "TS 29.329"]
+    clause: Sh UDR/SNR (read-only)
+    rule: read-only IMSI-change age / binding ⇒ swap flag (no AIR/IDR)
+    check: mapping_present
+    expect: { key: "fresh_lte" }
+
+  - id: H5
+    title: Attachment liveness / purged
+    spec: ["TS 29.272"]
+    clause: ULR/ULA (316), PUR/PUA (321)
+    rule: attached+reachable ⇒ live; purged ⇒ FALLBACK
+    check: mapping_present
+    expect: { key: "reachable_lte" }
+
+  - id: H6
+    title: Fail-closed (cardinal)
+    spec: ["docs/design/design-invariants.md §4"]
+    clause: fail-closed
+    rule: any missing evidence / timeout ⇒ FALLBACK, never soft-approve
+    check: flag
+    expect: { key: "fail_closed", value: true }
+
+  - id: H7
+    title: Dialog hygiene — one dialog, abort on timeout
+    spec: ["docs/design/design-invariants.md §4", "TS 23.018/23.060"]
+    clause: TC-TIMER
+    rule: one dialog per stage; timeout ⇒ abort(); zero leaks
+    check: flag
+    expect: { key: "abort_on_timeout", value: true }
+
+  - id: H8
+    title: Privacy — MSISDN/IMSI/vectors never leave SAS
+    spec: ["docs/design/design-invariants.md §4"]
+    clause: privacy
+    rule: identity data never returned to the mobile app
+    check: flag
+    expect: { key: "privacy_msisdn_never_to_app", value: true }
+
+  - id: H9
+    title: Wi-Fi path is TS.43/EAP-AKA, not S6a
+    spec: ["TS 33.402"]
+    clause: SWm/SWx
+    rule: Wi-Fi silent auth rides EAP-AKA via 3GPP AAA; S6a needs LTE attach
+    check: mapping_present
+    expect: { key: "wifi_silent_auth" }
+
+  - id: H10
+    title: Fallback SMS OTP routes firewalled (SGd)
+    spec: ["TS 29.338", "FS.19"]
+    clause: SGd via DEA
+    rule: SGd MT-FSM behind the DEA; Home Routing; never raises assurance
+    check: mapping_present
+    expect: { key: "fallback_sms" }
+
+  - id: H11
+    title: TCAP dialog/timer bound (no leak)
+    spec: ["TS 23.018", "TS 23.060"]
+    clause: TC-TIMER / Q.774
+    rule: every TC-BEGIN ends in TC-END or TC-ABORT within budget
+    check: flag
+    expect: { key: "one_dialog_per_stage", value: true }
+
+  - id: H12
+    title: 5G path via Nudm/Nausf, SEPP/N32 boundary
+    spec: ["TS 33.501"]
+    clause: N32 / SEPP
+    rule: 5G silent auth via NEF→Nudm/Nausf; SEPP filters cross-PLMN probes
+    check: mapping_present
+    expect: { key: "reachable_5g" }
+
+  - id: H13
+    title: Resolver stays data-plane (no IP→MSISDN in MAP/Diameter)
+    spec: ["TS 29.273"]
+    clause: S6b/SGi
+    rule: IP binding is PGW/PCRF data-plane; MAP/Diameter never resolve IP
+    check: mapping_present
+    expect: { key: "map_vs_diameter_no_ip2msisdn" }
+
+  - id: H14
+    title: CAMARA contract fidelity
+    spec: ["CAMARA NV v2.1.0", "CAMARA ICM", "CAMARA SimSwap v2.1.0", "CAMARA OneTimePasswordSMS v1.1.1"]
+    clause: >-
+      /verify, /device-phone-number, SimSwap, OTP SMS, x-correlator, ErrorInfo,
+      request-body strictness, /bc-authorize, /token, private_key_jwt,
+      client_credentials, JWT bearer
+    rule: >-
+      /verify ⇒ devicePhoneNumberVerified boolean; single-use ≤300s token; 403
+      non-mobile auth; x-correlator validated/echoed; unknown CAMARA request
+      properties ⇒ 400 INVALID_ARGUMENT; /camara aliases delegate to legacy
+      resources and /camara/health reports UP; /bc-authorize and /token implement
+      CAMARA ICM CIBA, client_credentials and JWT bearer grants, private_key_jwt
+      client authentication, one-time auth_req_id/client binding, CAMARA scope
+      policy and user-bound versus 2-legged token separation
+    check: camara_contract
+    expect:
+      requirements:
+        - path: sas-api/src/main/java/et/restlink/sas/api/VerifyResource.java
+          label: NV endpoints
+          patterns:
+            - '@Path\s*\(\s*"/number-verification/v2/verify"\s*\)'
+            - '@Path\s*\(\s*"/number-verification/v2/device-phone-number"\s*\)'
+            - '@Path\s*\(\s*"/verify"\s*\)'
+            - '@Path\s*\(\s*"/retrieve-phone-number"\s*\)'
+          tokens:
+            - 'NUMBER_VERIFICATION.USER_NOT_AUTHENTICATED_BY_MOBILE_NETWORK'
+        - path: sas-api/src/main/java/et/restlink/sas/api/dto/VerifyResponseDto.java
+          label: NV response
+          patterns:
+            - 'boolean\s+devicePhoneNumberVerified'
+        - path: sas-api/src/main/java/et/restlink/sas/security/TokenValidator.java
+          label: token lifetime and replay key
+          tokens:
+            - 'MAX_TOKEN_LIFETIME_SECONDS = 300L'
+            - '"jti"'
+          patterns:
+            - 'exp\s*-\s*iat\s*>\s*MAX_TOKEN_LIFETIME_SECONDS'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/AccessTokenService.java
+          label: single-use access token
+          tokens:
+            - 'TOKEN_TTL_SECONDS = 300L'
+            - 'markConsumed(String jti)'
+            - 'isConsumed(String jti)'
+        - path: sas-api/src/main/java/et/restlink/sas/simswap/SimSwapResource.java
+          label: SimSwap endpoints
+          tokens:
+            - '@Path("/sim-swap/v2")'
+            - '@Path("/check")'
+            - '@Path("/retrieve-date")'
+        - path: sas-api/src/main/java/et/restlink/sas/otpsms/OtpSmsResource.java
+          label: OTP SMS endpoints
+          tokens:
+            - '@Path("/one-time-password-sms/v1")'
+            - '@Path("/send-code")'
+            - '@Path("/validate-code")'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraHeaders.java
+          label: correlator header
+          tokens:
+            - 'CORRELATOR = "x-correlator"'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraPaths.java
+          label: CAMARA path normalization
+          tokens:
+            - 'API_ROOT = "/camara"'
+            - 'NUMBER_VERIFICATION_PREFIX = "/number-verification/"'
+            - 'SIM_SWAP_PREFIX = "/sim-swap/"'
+            - 'ONE_TIME_PASSWORD_SMS_PREFIX = "/one-time-password-sms/"'
+            - 'isCamaraPath('
+            - 'withoutApiRoot('
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraCorrelatorRequestFilter.java
+          label: correlator validation
+          tokens:
+            - '^[a-zA-Z0-9\\-_:;./<>{}]{0,256}$'
+            - 'CamaraPaths.isCamaraPath('
+            - 'CamaraHeaders.CORRELATOR'
+            - 'abortWith('
+            - 'CamaraErrorInfo.invalidArgument('
+            - 'BAD_REQUEST'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraCorrelatorResponseFilter.java
+          label: correlator echo
+          tokens:
+            - 'CamaraPaths.isCamaraPath('
+            - 'CamaraCorrelatorRequestFilter.isValid('
+            - 'remove(CamaraHeaders.CORRELATOR)'
+            - 'putSingle(CamaraHeaders.CORRELATOR, value)'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraErrorInfo.java
+          label: ErrorInfo
+          tokens:
+            - 'record CamaraErrorInfo(int status, String code, String message)'
+            - 'CODE_INVALID_ARGUMENT = "INVALID_ARGUMENT"'
+            - 'new CamaraErrorInfo(400, CODE_INVALID_ARGUMENT, message)'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraConformanceException.java
+          label: conformance exception
+          tokens:
+            - 'new CamaraConformanceException(400, "INVALID_ARGUMENT", message)'
+            - 'int status()'
+            - 'String code()'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraConformanceExceptionMapper.java
+          label: conformance exception mapper
+          tokens:
+            - 'ExceptionMapper<CamaraConformanceException>'
+            - 'new CamaraErrorInfo(exception.status(), exception.code(),'
+            - 'MediaType.APPLICATION_JSON'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraUnrecognizedPropertyExceptionMapper.java
+          label: strict request-body mapper
+          tokens:
+            - 'ExceptionMapper<UnrecognizedPropertyException>'
+            - 'CamaraErrorInfo.invalidArgument('
+            - 'unknown request property: '
+            - 'BAD_REQUEST'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraHealthResource.java
+          label: health alias
+          tokens:
+            - '@Path("/camara/health")'
+            - 'new CamaraHealthStatus("UP")'
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraNumberVerificationResource.java
+          label: NV alias delegation
+          tokens:
+            - '@Path("/camara/number-verification/v2")'
+            - '@Path("/verify")'
+            - '@Path("/device-phone-number")'
+            - 'delegate.verifyV2('
+            - 'delegate.devicePhoneNumber('
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraSimSwapResource.java
+          label: SimSwap alias delegation
+          tokens:
+            - '@Path("/camara/sim-swap/v2")'
+            - '@Path("/check")'
+            - '@Path("/retrieve-date")'
+            - 'delegate.check('
+            - 'delegate.retrieveDate('
+        - path: sas-api/src/main/java/et/restlink/sas/camara/CamaraOtpSmsResource.java
+          label: OTP SMS alias delegation
+          tokens:
+            - '@Path("/camara/one-time-password-sms/v1")'
+            - '@Path("/send-code")'
+            - '@Path("/validate-code")'
+            - 'delegate.sendCode('
+            - 'delegate.validateCode('
+        - path: sas-api/src/main/java/et/restlink/sas/api/dto/VerifyRequestDto.java
+          label: strict NV request body
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*false\s*\)'
+        - path: sas-api/src/main/java/et/restlink/sas/simswap/SimSwapCheckRequest.java
+          label: strict SimSwap check body
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*false\s*\)'
+        - path: sas-api/src/main/java/et/restlink/sas/simswap/SimSwapDateRequest.java
+          label: strict SimSwap date body
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*false\s*\)'
+        - path: sas-api/src/main/java/et/restlink/sas/otpsms/SendCodeRequest.java
+          label: strict OTP send body
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*false\s*\)'
+        - path: sas-api/src/main/java/et/restlink/sas/otpsms/ValidateCodeRequest.java
+          label: strict OTP validate body
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*false\s*\)'
+        - path: sas-subscriber-exposure/src/main/java/et/restlink/sas/exposure/SessionTupleResource.java
+          label: lenient non-CAMARA session tuple extension
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*true\s*\)\s*public\s+record\s+TupleRequest'
+        - path: sas-entitlement/src/main/java/et/restlink/sas/entitlement/EntitlementResource.java
+          label: lenient non-CAMARA entitlement extension
+          patterns:
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*true\s*\)\s*public\s+record\s+IssueRequest'
+            - '@JsonIgnoreProperties\s*\(\s*ignoreUnknown\s*=\s*true\s*\)\s*public\s+record\s+ExchangeRequest'
+        - path: sas-host/src/main/resources/application.properties
+          label: runtime strict Jackson behavior
+          tokens:
+            - 'quarkus.jackson.fail-on-unknown-properties=true'
+        - path: sas-api/src/test/java/et/restlink/sas/camara/CamaraConformanceTest.java
+          label: CAMARA conformance tests
+          tokens:
+            - 'pathsRecognizeCamaraSurfaces'
+            - 'pathsStripConfigurableApiRoot'
+            - 'correlatorPatternMatchesCamaraSchema'
+            - 'requestFilterRejectsInvalidCorrelatorOnCamaraPaths'
+            - 'requestFilterAllowsValidCorrelatorAndNonCamaraPaths'
+            - 'responseFilterEchoesOnlyValidCorrelator'
+            - 'conformanceExceptionMapperReturnsCamaraErrorInfo'
+            - 'verifyRequestRejectsUnknownProperties'
+            - 'simSwapRequestsRejectUnknownProperties'
+            - 'otpRequestsRejectUnknownProperties'
+            - 'camaraAliasRoutesAreAnnotated'
+            - 'numberVerificationAliasDelegates'
+            - 'simSwapAliasDelegates'
+            - 'otpSmsAliasDelegates'
+            - 'healthAliasReportsUp'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/TokenResource.java
+          label: CAMARA ICM token grants
+          tokens:
+            - '@Path("/token")'
+            - 'CIBA_GRANT_TYPE = "urn:openid:params:grant-type:ciba"'
+            - 'CLIENT_CREDENTIALS_GRANT_TYPE = "client_credentials"'
+            - 'JWT_BEARER_GRANT_TYPE = OAuthClientAuthenticator.JWT_BEARER_GRANT_TYPE'
+            - 'scope MUST NOT be specified for the CIBA token request'
+            - 'scope MUST NOT be specified for the JWT bearer token request'
+            - 'auth_req_id was issued to another client'
+            - 'issueClientToken('
+            - 'issueUserToken('
+            - 'tel:<E.164> or operatortoken:<token>'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/BcAuthorizeResource.java
+          label: CIBA client binding
+          tokens:
+            - '@Path("/bc-authorize")'
+            - '@FormParam("client_assertion_type")'
+            - '@FormParam("client_assertion")'
+            - 'authenticateClient('
+            - 'client.authorizeGrant(TokenResource.CIBA_GRANT_TYPE)'
+            - 'client.authorizeScope(scope, false)'
+            - 'client.clientId()'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/OAuthClient.java
+          label: registered-client grant/scope policy
+          tokens:
+            - 'AUTH_METHOD_PRIVATE_KEY_JWT = "private_key_jwt"'
+            - 'authorizeScope(String requestedScope, boolean purposeRequired)'
+            - 'authorizeGrantedScopes(Set<String> grantedScopes)'
+            - 'a dpv purpose scope is required'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/OAuthClientAuthenticator.java
+          label: private_key_jwt assertion policy
+          tokens:
+            - 'CLIENT_ASSERTION_TYPE_JWT_BEARER'
+            - 'JWT_BEARER_GRANT_TYPE'
+            - 'authenticateJwtBearer('
+            - 'client has no usable private_key_jwt key'
+            - 'MAX_ASSERTION_LIFETIME_SECONDS = 300L'
+            - 'useOnce('
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/OAuthScopePolicy.java
+          label: CAMARA scope policy
+          tokens:
+            - 'PURPOSE_PREFIX = "dpv:"'
+            - 'at least one CAMARA API scope is required'
+            - 'unsupported scope: '
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/OAuthMetadataService.java
+          label: ICM discovery metadata
+          tokens:
+            - 'grant_types_supported'
+            - 'token_endpoint_auth_methods_supported'
+            - 'token_endpoint_auth_signing_alg_values_supported'
+            - 'backchannel_authentication_endpoint'
+        - path: sas-api/src/main/java/et/restlink/sas/oauth/AccessTokenService.java
+          label: user-bound versus 2-legged token model
+          tokens:
+            - 'issueUserToken('
+            - 'issueClientToken('
+            - '"token_use"'
+        - path: sas-api/src/test/java/et/restlink/sas/oauth/OauthTokenResourceTest.java
+          label: token-grant tests
+          tokens:
+            - 'cibaTokenForAnotherClient_invalidGrant400'
+            - 'clientCredentialsHappy_returns2LeggedToken'
+            - 'jwtBearerHappyWithTelSubject_returns3LeggedToken'
+            - 'jwtBearerHappyWithOperatorToken_resolvesSubscriber'
+        - path: sas-api/src/test/java/et/restlink/sas/oauth/OAuthClientAuthenticatorTest.java
+          label: private_key_jwt tests
+          tokens:
+            - 'validClientAssertionIsAccepted'
+            - 'replayedAssertionIsRejected'
+            - 'jwtBearerSubjectMayIdentifyTheUser'
+  # -------------------------------------------------------------------------
+  # P-H1…P-H7 — production deployment gates.
+  # Unlike H1–H14 (which assert the documented design contract), these assert
+  # that harness/preflight_prod.py refuses a deployment that would start in a
+  # lab-shaped state. Each scenario is a deliberate misconfiguration applied to
+  # a synthetic complete `prod` profile; the gate passes only if the expected
+  # PRO-xx checks fire. No JVM, no SS7 stack, no secrets required.
+  # -------------------------------------------------------------------------
+  - id: H15
+    title: prod profile admits a correctly provisioned deployment
+    spec: ["FS.31", "CAMARA NV v2.1.0"]
+    clause: baseline
+    rule: a complete prod profile + real secrets passes every PRO check (gate is not vacuous)
+    check: preflight
+    expect: { baseline: true }
+
+  - id: H16
+    title: northbound authentication cannot be softened
+    spec: ["FS.11", "CAMARA NV v2.1.0"]
+    clause: /verify authorization (FS.11 §3.3.4 spoofed identity)
+    rule: token validation off, API-key enforcement off, short/dropped secret, over-pinned
+      scope or a reused tenant key must all block deployment
+    check: preflight
+    expect:
+      scenarios: ["auth off", "api-key enforcement off", "over-pinned scope",
+                  "duplicate tenant key", "key dropped from profile",
+                  "secret too short", "secret env var unset"]
+
+  - id: H17
+    title: cleartext and unauthenticated transport are refused
+    spec: ["FS.07", "FS.31"]
+    clause: transport protection
+    rule: insecure-requests enabled, client-auth none, or a lab-relative keystore must fail
+    check: preflight
+    expect:
+      scenarios: ["cleartext HTTP allowed", "mTLS off", "lab keystore path"]
+
+  - id: H18
+    title: no fake signalling path in production
+    spec: ["TS 29.002", "TS 29.272", "TS 29.273", "TS 29.338"]
+    clause: PSI/ATI/SAI + Sh UDR (read-only) + S6b-RADIUS provisioning + SGd fallback SMS
+    rule: the CAMARA gateway configures no signalling transport (layered ADR §2 — MAP,
+      Diameter and the resolver feed live in sas-ecs), reaches the entitlement server over
+      HTTPS (not plain HTTP, not loopback) with a real home PLMN, and never switches the OTP
+      SMS fallback on with the lab log-only sender
+    check: preflight
+    expect:
+      scenarios: ["signalling transport left in the gateway", "plain-HTTP exposure client",
+                  "loopback exposure client", "home PLMN not a PLMN", "lab OTP SMS sender"]
+
+  - id: H19
+    title: TS.43 entitlement flow stays signed and attested
+    spec: ["TS 33.402", "GSMA TS.43", "CAMARA NV v2.1.0"]
+    clause: EAP-AKA SWm/SWx + entitlement token single-use
+    rule: >-
+      on the entitlement server (sas-ecs) the legacy HMAC token format, unencrypted
+      operator tokens or /issue without AAA attestation must block deploy
+    check: preflight
+    expect:
+      service: ecs
+      scenarios: ["unsigned entitlement tokens", "unencrypted operator tokens",
+                  "attestation off"]
+
+  - id: H20
+    title: admin surface and persistence leave the lab
+    spec: ["FS.31"]
+    clause: baseline controls / auditability
+    rule: default admin key, non-Secure cookies, H2 file database or a relative log
+      directory must block deployment
+    check: preflight
+    expect:
+      scenarios: ["lab admin key", "insecure cookies", "H2 lab database", "relative log dir"]
+
+  - id: H21
+    title: tenant metering is bound and evidence stays internal
+    spec: ["CAMARA NV v2.1.0", "SG.22"]
+    clause: per-tenant accountability / /verify response body
+    rule: quota for a nonexistent tenant or assurance detail forced on globally must fail
+    check: preflight
+    expect:
+      scenarios: ["quota for unknown tenant", "assurance detail on"]
+
+  - id: H22
+    title: device bearer declarations use one vocabulary everywhere
+    spec: ["TS 29.002", "TS 29.272", "CAMARA NV v2.1.0"]
+    clause: POST /session-tuple accessTech / X-Sas-Access-Tech
+    rule: a device may only name a bearer the SAS can parse (GS_2G3G, LTE, NR) or admit
+      UNKNOWN; a Wi-Fi or unknown tuple must never seed a cellular binding
+    check: access_tech_parity
+    expect:
+      cellular: ["GS_2G3G", "LTE", "NR"]
+      non_cellular: ["WIFI"]
+      sources:
+        - sas-common/src/main/java/et/restlink/sas/model/AccessTech.java
+        - sas-subscriber-exposure/src/main/java/et/restlink/sas/exposure/SessionTupleResource.java
+        - sdk/ue-android/src/main/java/et/restlink/uesdk/android/AccessTech.java
+        - sdk/ue-ios/Sources/UESDK/AccessTech.swift
+        - sdk/ue-web/src/session-tuple.js
+      unknown_sources:
+        - sdk/ue-android/src/main/java/et/restlink/uesdk/android/AccessTech.java
+        - sdk/ue-ios/Sources/UESDK/AccessTech.swift
+        - sdk/ue-web/src/session-tuple.js
+
+  - id: H23
+    title: the dual license is stated in every place that binds a user
+    spec: ["AGPL-3.0 §13 (remote network interaction)", "CAMARA NumberVerification v2.1.0 (Apache-2.0)"]
+    clause: LICENSE.md + component READMEs + Maven/npm license metadata
+    rule: >-
+      Community is AGPL-3.0-or-later and Operator is the proprietary grant; both
+      must be declared per component under one SPDX expression, the AGPL text must
+      ship inside the tree, and no component may assert a permissive grant — a
+      permissive client SDK is an Operator-license deliverable (owner decision),
+      never a silent code change
+    check: license_parity
+    expect:
+      spdx: "AGPL-3.0-or-later OR LicenseRef-Silent-Auth-Operator-1.0"
+      editions: ["AGPL-3.0", "Operator"]
+      edition_rows:
+        - "(?m)^\\|\\s*\\*\\*Community\\*\\*\\s*\\|"
+        - "(?m)^\\|\\s*\\*\\*Operator\\*\\*\\s*\\|"
+      license_file: LICENSE.md
+      root_readme: README.md
+      bundled_texts:
+        - path: LICENSES/AGPL-3.0.txt
+          must_include:
+            - "GNU AFFERO GENERAL PUBLIC LICENSE"
+            - "13. Remote Network Interaction"
+      license_file_terms:
+        - "Option 1 — AGPL-3.0 (Community)"
+        - "Option 2 — Commercial Operator license"
+        - "AGPL-3.0-or-later OR LicenseRef-Silent-Auth-Operator-1.0"
+        - "remote network interaction"
+        - "Spec material (not relicensed)"
+        - "LICENSES/AGPL-3.0.txt"
+      readmes:
+        - sas-host/README.md
+        - sas-ecs-host/README.md
+        - sas-jss7-testapp/README.md
+        - sas-diameter-testapp/README.md
+        - sdk/ue-android/README.md
+        - sdk/ue-ios/README.md
+        - sdk/ue-web/README.md
+        - sdk/bank-backend/README.md
+      poms:
+        - pom.xml
+        - sdk/ue-android/pom.xml
+        - sdk/bank-backend/pom.xml
+        - sas-jss7-testapp/pom.xml
+        - sas-diameter-testapp/pom.xml
+      npm:
+        - sdk/ue-web/package.json
+      forbid_in_license_section:
+        - "(?i)licensed under the (MIT|Apache|BSD|ISC)"
+        - "(?i)released under the (MIT|Apache|BSD|ISC)"
+        - "Permission is hereby granted, free of charge"
+        - "(?i)dedicated to the public domain"
+
+
+  # ---------------------------------------------------------------------------
+  # H24: architecture boundary. The SAS is a thin northbound over one micro-jainslee
+  # runtime. Wire a transport straight into a REST resource and the tree still
+  # compiles — it just stops having container-managed activities, bounded dialogs
+  # and one abort path. Exceptions are an explicit ratcheted allow-list.
+  # ---------------------------------------------------------------------------
+  - id: H24
+    title: only micro-jainslee services run the SAS — nothing is coded around them
+    spec: ["TS 23.018 / TS 23.060 (TC-TIMER)", "TS 29.002", "TS 29.272", "CAMARA NV v2.1.0"]
+    clause: >-
+      event routing, activity state, timers and signalling transports live inside
+      micro-jainslee (container + RA + SBB); the HTTP layer submits events and
+      awaits the outcome, never the other way round
+    rule: >-
+      the container API may be touched from the bootstrap seam only; SS7/Diameter
+      clients may be imported by RA delegates only; no raw SLEE API, no hand-rolled
+      dispatcher, timer or socket outside an RA, and no direct RA/backend call from
+      a REST or service class — each accepted exception is an allow-list entry, and
+      a stale entry fails the gate as hard as new debt
+    check: slee_boundary
+    expect:
+      runtime_modules: ["sas-common", "sas-token", "sas-subscriber-api", "sas-operator-adapter",
+                        "sas-api", "sas-entitlement", "sas-subscriber-exposure", "sas-host",
+                        "sas-ecs-host"]
+      exempt_path_parts: ["/ras/"]
+      import_rules:
+        - label: "SLEE container touched outside the bootstrap seam"
+          exempt: []
+          imports: ["com.microjainslee.core."]
+          # One seam per binary: sas-camara (SasBootstrap) and sas-ecs (EcsBootstrap).
+          only_in:
+            - sas-host/src/main/java/et/restlink/sas/bootstrap/SasBootstrap.java
+            - sas-ecs-host/src/main/java/et/restlink/sas/bootstrap/EcsBootstrap.java
+        - label: "signalling transport imported outside an RA"
+          imports: ["com.mobius.", "org.restcomm.", "io.netty."]
+          only_in: []
+        - label: "raw JSR-240 SLEE API imported (a second container)"
+          exempt: []
+          imports: ["javax.slee.", "jakarta.slee."]
+          only_in: []
+      pattern_rules:
+        - label: "thread or dispatcher hand-rolled outside an RA"
+          pattern: 'Executors\.new|new Thread\(|new Timer\(|scheduleAtFixedRate|ThreadPoolExecutor'
+          only_in:
+            - sas-host/src/main/java/et/restlink/sas/cdr/CdrDbFlusher.java
+        - label: "raw socket or HTTP client outside an RA"
+          pattern: 'new\s+(?:java\.net\.)?(?:ServerSocket|DatagramSocket|Socket)\(|HttpClient\.new|openConnection\('
+          only_in: []
+        - label: "RA delegate reached straight from a caller (bypasses the container)"
+          exempt: []
+          pattern: '\.(resolverBackend|subscribers|mapVerifierBackend|s6aVerifierBackend|swxVerifierBackend)\s*\('
+          only_in:
+            - sas-subscriber-exposure/src/main/java/et/restlink/sas/exposure/SessionTupleResource.java
+            # layered ADR §2: the non-SBB callers of the exposure client (network anchor,
+            # operator-token redemption, SIM Swap evidence) reach it through the seam.
+            - sas-api/src/main/java/et/restlink/sas/oauth/AuthorizationRequestService.java
+            - sas-api/src/main/java/et/restlink/sas/oauth/OperatorTokenAnchor.java
+            - sas-host/src/main/java/et/restlink/sas/simswap/HostSimSwapEvidence.java
+      poms: ["pom.xml", "sas-common/pom.xml", "sas-token/pom.xml", "sas-subscriber-api/pom.xml",
+             "sas-operator-adapter/pom.xml",
+             "sas-api/pom.xml", "sas-entitlement/pom.xml", "sas-subscriber-exposure/pom.xml",
+             "sas-host/pom.xml",
+             "sas-ecs-host/pom.xml"]
+      pinned_group: "com.microjainslee"
+      pin_property: '${microjainslee.version}'
+
+
+  - id: H25
+    title: two binaries split by layer — the CAMARA gateway signals nothing, only sas-ecs reaches the core
+    spec: ["GSMA TS.43", "CAMARA ICM", "TS 29.002", "TS 29.273", "FS.11", "RFC 7516"]
+    clause: >-
+      layered ADR §2/§3: sas-camara and sas-ecs meet only through the subscriber exposure
+      API (sas-subscriber-api); entitlement signalling uses SAI/SendIMSI (MAP) or MAR/SAR
+      (SWx) only
+    rule: >-
+      no module of one binary depends on or imports the other's code; the gateway's whole
+      internal dependency closure carries no operator adapter, MAP, Diameter or SCTP artifact
+      (and neither does its packaged lib/ when built); shared libraries import neither side;
+      the entitlement path never imports ATI, SRI-SM or S6a AIR, and never passes AKA key
+      material to a log call
+    check: entitlement_split
+    expect:
+      pom_forbidden:
+        - pom: sas-host/pom.xml
+          artifacts: ["sas-entitlement", "sas-ecs-host", "sas-subscriber-exposure",
+                      "sas-operator-adapter"]
+          why: the CAMARA server must deploy without the entitlement server (operator ECS mode)
+        - pom: sas-api/pom.xml
+          artifacts: ["sas-entitlement", "sas-ecs-host", "sas-host", "sas-subscriber-exposure",
+                      "sas-operator-adapter"]
+          why: the CAMARA library knows operator tokens only through sas-token
+        - pom: sas-ecs-host/pom.xml
+          artifacts: ["sas-api", "sas-host"]
+          why: the entitlement server must not expose or embed a CAMARA endpoint
+        - pom: sas-entitlement/pom.xml
+          artifacts: ["sas-api", "sas-host", "sas-ecs-host"]
+          why: the entitlement library depends on sas-common and sas-token only
+        - pom: sas-token/pom.xml
+          artifacts: ["sas-api", "sas-entitlement", "sas-host", "sas-ecs-host", "sas-operator-adapter"]
+          why: the shared token profile is a leaf library
+        - pom: sas-subscriber-api/pom.xml
+          artifacts: ["sas-api", "sas-entitlement", "sas-host", "sas-ecs-host", "sas-operator-adapter",
+                      "sas-token", "sas-subscriber-exposure"]
+          why: the exposure contract is shared by both sides of the hop and carries no transport or surface
+        - pom: sas-subscriber-exposure/pom.xml
+          artifacts: ["sas-api", "sas-host", "sas-ecs-host", "sas-operator-adapter", "sas-entitlement"]
+          why: the exposure surface submits events only; the SBB in sas-ecs owns the signalling
+      import_forbidden:
+        - paths: ["sas-entitlement/src/main", "sas-ecs-host/src/main", "sas-subscriber-exposure/src/main"]
+          prefixes: ["et.restlink.sas.oauth.", "et.restlink.sas.camara.",
+                     "et.restlink.sas.simswap.", "et.restlink.sas.otpsms.",
+                     "et.restlink.sas.sbbs.VerifySbb",
+                     "et.restlink.sas.api.VerifyResource", "et.restlink.sas.api.SasVerifyEngine"]
+          why: CAMARA code reached from the entitlement server
+        - paths: ["sas-api/src/main", "sas-host/src/main"]
+          prefixes: ["et.restlink.sas.entitlement.", "et.restlink.sas.events.Ts43",
+                     "et.restlink.sas.model.Ts43", "et.restlink.sas.api.SasEntitlementEngine",
+                     "et.restlink.sas.api.Ts43Resource", "et.restlink.sas.sbbs.EntitlementSbb",
+                     "et.restlink.sas.exposure.", "et.restlink.sas.events.SubscriberQuery",
+                     "et.restlink.sas.sbbs.SubscriberSbb",
+                     "org.restcomm.", "com.mobius.", "et.restlink.sas.ras.mapverifier.",
+                     "et.restlink.sas.ras.s6averifier.", "et.restlink.sas.ras.swxverifier.",
+                     "et.restlink.sas.ras.binding.", "et.restlink.sas.ras.authvector.",
+                     "et.restlink.sas.config.SasTransportConfig"]
+          why: entitlement-server code reached from the CAMARA server
+        - paths: ["sas-common/src/main", "sas-token/src/main", "sas-subscriber-api/src/main",
+                  "sas-operator-adapter/src/main"]
+          prefixes: ["et.restlink.sas.oauth.", "et.restlink.sas.camara.",
+                     "et.restlink.sas.entitlement.", "et.restlink.sas.api.",
+                     "et.restlink.sas.simswap.", "et.restlink.sas.otpsms."]
+          why: a shared library imports one binary's surface
+      pattern_forbidden:
+        - paths: ["sas-operator-adapter/src/main/java/et/restlink/sas/ras/authvector",
+                  "sas-operator-adapter/src/main/java/et/restlink/sas/ras/binding",
+                  "sas-ecs-host/src/main", "sas-entitlement/src/main"]
+          pattern: '^import\s+[\w.]*\.(AnyTimeInterrogation\w*|SendRoutingInfoForSM\w*|AuthenticationInformationRequest|AuthenticationInformationAnswer);'
+          why: ATI (FS.11 Cat 1), SRI-SM (Home Routing correlation IDs) and S6a AIR are banned on the entitlement path
+        - paths: ["sas-ecs-host/src/main", "sas-entitlement/src/main",
+                  "sas-operator-adapter/src/main/java/et/restlink/sas/ras/authvector"]
+          pattern: 'LOG\.\w+\([^;]*\.(ck|ik|xres|kAut|kEncr|msk|emsk|autn|rand)\(\)'
+          why: AKA key material passed to a log call
+      closure_forbidden:
+        - binary: sas-host
+          artifacts: ["sas-operator-adapter", "sas-entitlement", "sas-subscriber-exposure",
+                      "sas-ecs-host"]
+          groups: ["org.restcomm", "org.mobicents", "com.mobius-software"]
+          artifact_pattern: '(sctp|diameter|jss7|corsac|ss7)'
+          artifact_lib: sas-host/target/quarkus-app/lib/main
+          why: the CAMARA gateway signals no core network (layered ADR §2)
+      required:
+        - file: sas-ecs-host/src/main/java/et/restlink/sas/bootstrap/EcsBootstrap.java
+          pattern: 'implements SasEntitlementEngine'
+          why: the entitlement server owns the /ts43 → SLEE bridge
+        - file: sas-host/src/main/java/et/restlink/sas/bootstrap/SasBootstrap.java
+          pattern: 'implements SasVerifyEngine \{'
+          why: the CAMARA seam no longer implements the entitlement engine
+
+  - id: H26
+    title: the entitlement server's prod profile admits a real deployment and refuses lab crypto
+    spec: ["GSMA TS.43", "TS 33.402", "RFC 7516", "RFC 7518"]
+    clause: sas-ecs prod profile
+    rule: >-
+      a provisioned sas-ecs passes; fabricated auth vectors, a lab or public decryption
+      key, a per-instance ledger, redemption handed back to CAMARA, no IMSI->MSISDN source,
+      a lab subscriber table (sas.ecs.lab.subscribers-json, PRO-39),
+      the former /ts43/challenge + /ts43/respond shape, a TS.43 session cookie without
+      Secure or no home network for the TS.43 resource (PRO-40)
+      or an unauthenticated exposure surface block deploy (layered ADR D3/D7)
+    check: preflight
+    expect:
+      service: ecs
+      baseline: true
+      scenarios: ["lab auth vector source", "lab decryption key",
+                  "public key configured for decryption", "ledger on an H2 file",
+                  "redemption handed back to a CAMARA server", "no binding source",
+                  "ephemeral ECS signing key", "exposure surface on before M4",
+                  "random SIM-change source", "lab subscriber table in a properties file",
+                  "lab subscriber table in the environment",
+                  "former ts43 shape on in a properties file",
+                  "former ts43 shape on in the environment",
+                  "ts43 session cookie without Secure", "ts43 home network not a PLMN"]
+
+  - id: H27
+    title: the CAMARA authorization server signs ES256 and accepts operator tokens only in CAMARA form
+    spec: ["CAMARA ICM", "RFC 9068", "RFC 7515", "RFC 7516", "RFC 8725", "OIDC Core §8.1"]
+    clause: sas-camara OAuth AS + resource server + operator-token acceptance (layered ADR D3/D6)
+    rule: >-
+      HS256 bearer tokens, an ephemeral AS key, a resource server not pinned to this AS,
+      unauthenticated OAuth clients, or the lab-only operator-token forms (direct bearer
+      on /verify, X-Sas-Operator-Token header, device-carried login_hint on /authorize)
+      block deploy; the token itself is redeemed
+      at the entitlement server, so the gateway holds no key for it
+    check: preflight
+    expect:
+      service: camara
+      scenarios: ["HS256 bearer tokens re-enabled", "ephemeral AS signing key",
+                  "resource server not pinned to this AS", "OAuth client auth off",
+                  "direct operator-token bearer on", "operator-token header on",
+                  "operator-token login_hint on /authorize"]
+
+  - id: H28
+    title: the subscriber exposure contract and its Java halves cannot drift
+    spec: ["3GPP TS 29.522 (UEId)", "3GPP TS 29.122 (MonitoringEvent)", "RFC 9457", "RFC 8705"]
+    clause: docs/design/openapi/sas-subscriber-exposure-v1.yaml (layered ADR §4)
+    rule: >-
+      the OpenAPI paths, scopes and cause codes equal the Java contract (ExposureApi,
+      ExposureCause); the sas-ecs resource serves exactly those operations, the sas-camara
+      client calls exactly those operations, and SubscriberService has one method per
+      operation
+    check: exposure_contract
+    expect:
+      openapi: docs/design/openapi/sas-subscriber-exposure-v1.yaml
+      api_constants: sas-subscriber-api/src/main/java/et/restlink/sas/subscriber/ExposureApi.java
+      cause_enum: sas-subscriber-api/src/main/java/et/restlink/sas/subscriber/ExposureCause.java
+      service_interface: sas-subscriber-api/src/main/java/et/restlink/sas/subscriber/SubscriberService.java
+      ecs_resource: sas-subscriber-exposure/src/main/java/et/restlink/sas/exposure/SubscriberExposureResource.java
+      gateway_client: sas-host/src/main/java/et/restlink/sas/ras/exposure/ExposureClient.java
