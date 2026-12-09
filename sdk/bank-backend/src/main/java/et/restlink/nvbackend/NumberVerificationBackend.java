@@ -65,10 +65,27 @@ public final class NumberVerificationBackend {
     static final String JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
     static final String CIBA_GRANT = "urn:openid:params:grant-type:ciba";
 
-    /** Where the operator's endpoints are, and who the bank is. */
+    /**
+     * Where the operator's endpoints are, and who the bank is.
+     *
+     * @param apiKey the bank's tenant key, sent as {@code X-Api-Key} on every CAMARA API call
+     *               ({@code /verify}, {@code /device-phone-number}, {@code /sim-swap}) and never to
+     *               the OAuth endpoints. A gateway that bills per tenant (Restlink
+     *               {@code sas.security.enforce-api-keys=true}, the production setting) answers
+     *               {@code 401} without it. Null sends none.
+     */
     public record Config(String authorizationEndpoint, String tokenEndpoint, String backchannelEndpoint,
                          String apiRoot, String clientId, String redirectUri, String purpose,
-                         Jose clientKey, Jose dpopKey, Duration timeout) {
+                         Jose clientKey, Jose dpopKey, Duration timeout, String apiKey) {
+
+        /** Without a tenant key (a gateway that does not bill per tenant). */
+        public Config(String authorizationEndpoint, String tokenEndpoint, String backchannelEndpoint,
+                      String apiRoot, String clientId, String redirectUri, String purpose,
+                      Jose clientKey, Jose dpopKey, Duration timeout) {
+            this(authorizationEndpoint, tokenEndpoint, backchannelEndpoint, apiRoot, clientId, redirectUri,
+                    purpose, clientKey, dpopKey, timeout, null);
+        }
+
         public Config {
             Objects.requireNonNull(authorizationEndpoint, "authorizationEndpoint");
             Objects.requireNonNull(tokenEndpoint, "tokenEndpoint");
@@ -341,6 +358,9 @@ public final class NumberVerificationBackend {
 
     private HttpRequest.Builder authorized(HttpRequest.Builder b, AccessToken token, String method, String url) {
         b.header("x-correlator", UUID.randomUUID().toString());
+        if (config.apiKey() != null && !config.apiKey().isBlank()) {
+            b.header("X-Api-Key", config.apiKey());
+        }
         if (token.dpopBound()) {
             if (config.dpopKey() == null) {
                 throw new IllegalStateException("a DPoP-bound token needs the DPoP key that bound it");

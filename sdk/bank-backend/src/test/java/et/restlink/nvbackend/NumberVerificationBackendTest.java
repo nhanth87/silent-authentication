@@ -341,6 +341,30 @@ class NumberVerificationBackendTest {
     }
 
     @Test
+    void theTenantKeyGoesOnEveryCamaraCallAndNeverToTheTokenEndpoint() throws Exception {
+        // The gateway bills per tenant: with sas.security.enforce-api-keys=true (prod) /verify,
+        // /device-phone-number and /sim-swap answer 401 without the tenant's X-Api-Key.
+        Jose client = Jose.generate("k1");
+        NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
+                "https://sas.example.et/authorize", base + "/token", base + "/bc-authorize",
+                base + "/camara", "bank-a", "https://bank.example/cb", null, client, null, null, "tenant-key"),
+                new PendingAuthorizations(), null);
+        AccessToken t = nv.clientCredentials(NumberVerificationBackend.SCOPE_SIM_SWAP_CHECK);
+        assertNull(headers.get(0).get("x-api-key"), "the token endpoint gets no tenant key");
+        nv.simSwapCheck(t, "+251911111111", 240);
+        assertEquals("tenant-key", headers.get(1).get("x-api-key"));
+        nv.verify(t, "+251911111111");
+        assertEquals("tenant-key", headers.get(2).get("x-api-key"));
+    }
+
+    @Test
+    void withoutATenantKeyNoHeaderIsSent() throws Exception {
+        NumberVerificationBackend nv = backend(null, null, new PendingAuthorizations());
+        nv.verify(new AccessToken("at", false, 300, null, null), "+251911111111");
+        assertNull(headers.get(0).get("x-api-key"));
+    }
+
+    @Test
     void clientCredentialsAsksForATwoLeggedTokenWithPrivateKeyJwt() throws Exception {
         // SIM Swap v2.2.0: with a 2-legged token the backend names the number in the body.
         Jose client = Jose.generate("k1");
