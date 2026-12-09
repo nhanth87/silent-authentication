@@ -1,14 +1,20 @@
 /*
  * Silent Auth — Restlink (Ethiopia).
  * E2E: the Android SDK's CAMARA NV v2 flow against the packaged sas-camara +
- * sas-ecs. Runs on the JVM (single-file source launch) inside the private
- * network namespace set up by scripts/sdk-nv2-e2e.sh. Cases F-G drive
- * SilentLogin (SIM-based first, network fallback) with the shipped
- * bank-backend-sdk as the bank's server.
+ * sas-ecs. Runs on the JVM inside the private network namespace set up by
+ * scripts/sdk-nv2-e2e.sh (cases A-G) or scripts/android-ts43-e2e.sh (--ts43,
+ * cases H-J); both scripts compile it with the reference login backend. Cases
+ * F-G drive SilentLogin (SIM-based first, network fallback) with the shipped
+ * bank-backend-sdk as the bank's server; H-J drive SilentLogin with the real
+ * TS.43 token source (Ts43TokenSource over a MILENAGE test card) against
+ * sas-ecs /ts43 and the HLR simulator, through the reference login backend.
  *
  * Copyright (c) 2026 Tran Nhan (nhanth87). All rights reserved.
  */
 
+import com.bank.login.LoginHttp;
+import com.bank.login.LoginService;
+import com.sun.net.httpserver.HttpServer;
 import et.restlink.nvbackend.Jose;
 import et.restlink.nvbackend.NumberVerificationBackend;
 import et.restlink.uesdk.android.AccessTech;
@@ -17,9 +23,11 @@ import et.restlink.uesdk.android.AuthorizationResult;
 import et.restlink.uesdk.android.CellularBearer;
 import et.restlink.uesdk.android.CellularRequirement;
 import et.restlink.uesdk.android.CellularUnavailableException;
+import et.restlink.uesdk.android.MilenageCard;
 import et.restlink.uesdk.android.NumberVerification;
 import et.restlink.uesdk.android.OperatorTokenSource;
 import et.restlink.uesdk.android.SilentLogin;
+import et.restlink.uesdk.android.Ts43TokenSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -318,13 +326,142 @@ public class Nv2AndroidE2E {
                 && g.completed.get() == 1, "presented=" + g.presented.get() + " started=" + g.started.get());
     }
 
+    // ------------------------------------------------------------ TS.43 source (H-J)
+
+    /** The lab subscriber of the HLR simulator: IMSI, and K / OPc of 3GPP TS 35.208 test set 1. */
+    static final String LAB_IMSI = "655010000000001";
+    static final String SET1_K = "465b5ce8b199b49faa5f0a2ee238a6bc";
+    static final String SET1_OPC = "cd63cb71954a9f4e48a5994e37a02baf";
+    /** Another subscriber's card: test set 3 — the HLR's AUTN does not verify on it. */
+    static final String SET3_K = "fec86ba6eb707ed08905757b1bb44b8f";
+    static final String SET3_OPC = "1006020f0a478bf6b699f15c062e42b3";
+    static final String LOGIN = "http://127.0.0.1:18081";
+
+    static byte[] hex(String s) {
+        return java.util.HexFormat.of().parseHex(s);
+    }
+
+    /** The bank app's link to the reference login backend: the HTTP calls the app makes. */
+    static final class LoginOverHttp implements SilentLogin.Backend<String> {
+        String loginId;
+        int presented;
+        int started;
+
+        @Override
+        public String withOperatorToken(String operatorToken) throws IOException {
+            presented++;
+            String body = postJson("/api/login/operator-token",
+                    "{\"phone\":\"" + MSISDN + "\",\"operatorToken\":\"" + operatorToken + "\"}");
+            return body.replace(" ", "").contains("\"tokenUnusable\":true") ? null : body;
+        }
+
+        @Override
+        public String startNetworkLogin() throws IOException {
+            started++;
+            String body = postJson("/api/login/start", "{\"phone\":\"" + MSISDN + "\"}");
+            loginId = field(body, "loginId");
+            // The device reaches the gateway from the cell (10.20.30.40), not from 127.0.0.1.
+            return field(body, "authorizeUrl").replace("\\u0026", "&").replace(CAM, CAM_AS_SEEN_FROM_CELL);
+        }
+
+        @Override
+        public String completeNetworkLogin(String code, String state) throws IOException {
+            return postJson("/api/login/complete", "{\"loginId\":\"" + loginId + "\",\"code\":\"" + code
+                    + "\",\"state\":\"" + state + "\"}");
+        }
+
+        static String postJson(String path, String json) throws IOException {
+            try {
+                HttpResponse<String> r = HTTP.send(HttpRequest.newBuilder(URI.create(LOGIN + path))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(json)).build(), HttpResponse.BodyHandlers.ofString());
+                if (r.statusCode() != 200) {
+                    throw new IOException("login backend answered HTTP " + r.statusCode());
+                }
+                return r.body();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted");
+            }
+        }
+    }
+
+    static Ts43TokenSource ts43(MilenageCard card) {
+        return Ts43TokenSource.builder(ECS + "/ts43", card).allowInsecureHttpForLab(true)
+                .homeNetwork("655", "01").terminalId("356938035643809").appName("bank-app")
+                .terminal("RefVendor", "RefModel", "1.0").build();
+    }
+
+    static SilentLogin.Result<String> loginWith(MilenageCard card, LoginOverHttp app) throws IOException {
+        return SilentLogin.builder(null).allowInsecureHttpForLab(true).operatorTokens(ts43(card))
+                .bearerSource((need, t) -> CellularBearer.fromNetwork(new CellRadio(), AccessTech.LTE))
+                .build().run(app);
+    }
+
+    static void ts43Cases(Path dir) throws Exception {
+        Jose bankA = Jose.fromPrivateJwk(Files.readString(dir.resolve("keys").resolve("bank-a.jwk")));
+        NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
+                CAM + "/authorize", CAM + "/token", CAM + "/bc-authorize", CAM + "/camara",
+                "bank-a", "https://bank.example/cb", "dpv:FraudPreventionAndDetection", bankA, null, null, "key-plan"));
+        LoginService login = new LoginService(nv, phone -> "bank-session-" + phone.substring(phone.length() - 4),
+                CAM, "key-plan");
+        HttpServer web = new LoginHttp(login).start(18081);
+        try {
+            System.out.println("== H. SilentLogin + Ts43TokenSource (test card = the HLR's subscriber) -> SIM_BASED");
+            MilenageCard card = new MilenageCard(LAB_IMSI, hex(SET1_K), hex(SET1_OPC), 0);
+            LoginOverHttp h = new LoginOverHttp();
+            SilentLogin.Result<String> rh = loginWith(card, h);
+            check("path SIM_BASED", rh.path() == SilentLogin.Path.SIM_BASED, rh.toString());
+            check("loginSuccess true from /api/login/operator-token",
+                    rh.answer() != null && rh.answer().replace(" ", "").contains("\"loginSuccess\":true"),
+                    String.valueOf(rh.answer()).replaceAll("\"session\":\"[^\"]*\"", "\"session\":\"<bank session>\""));
+            check("one AKA run on the card, network login never started", card.calls() == 1 && h.started == 0,
+                    "calls=" + card.calls() + " started=" + h.started);
+
+            System.out.println("== I. a card of another subscriber (wrong K) -> no token -> v1 over the cell -> NETWORK");
+            MilenageCard stranger = new MilenageCard(LAB_IMSI, hex(SET3_K), hex(SET3_OPC), 0);
+            LoginOverHttp i = new LoginOverHttp();
+            SilentLogin.Result<String> ri = loginWith(stranger, i);
+            check("path NETWORK", ri.path() == SilentLogin.Path.NETWORK, ri.toString());
+            check("simReason no_token", SilentLogin.NO_TOKEN.equals(ri.simReason()), ri.toString());
+            check("loginSuccess true from /api/login/complete",
+                    ri.answer() != null && ri.answer().replace(" ", "").contains("\"loginSuccess\":true"),
+                    String.valueOf(ri.answer()).replaceAll("\"session\":\"[^\"]*\"", "\"session\":\"<bank session>\""));
+            check("no token was presented; the card rejected AUTN once", i.presented == 0 && stranger.calls() == 1,
+                    "presented=" + i.presented + " calls=" + stranger.calls());
+
+            System.out.println("== J. a card whose sequence number is ahead -> AUTS -> resync in the same session -> SIM_BASED");
+            MilenageCard ahead = new MilenageCard(LAB_IMSI, hex(SET1_K), hex(SET1_OPC), 1L << 20);
+            LoginOverHttp j = new LoginOverHttp();
+            SilentLogin.Result<String> rj = loginWith(ahead, j);
+            check("path SIM_BASED after resynchronisation", rj.path() == SilentLogin.Path.SIM_BASED, rj.toString());
+            check("loginSuccess true", rj.answer() != null && rj.answer().replace(" ", "").contains("\"loginSuccess\":true"),
+                    String.valueOf(rj.answer()).replaceAll("\"session\":\"[^\"]*\"", "\"session\":\"<bank session>\""));
+            check("two AKA runs on the card (stale, then fresh)", ahead.calls() == 2, "calls=" + ahead.calls());
+        } finally {
+            web.stop(0);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 2 && "--emit-client".equals(args[0])) {
             emitClient(Path.of(args[1]));
             return;
         }
+        if (args.length == 2 && "--emit-subscribers".equals(args[0])) {
+            // The gateway's SIM Swap check after a verified login needs the line's SIM history.
+            System.out.println("[{\"msisdn\":\"" + MSISDN + "\",\"imsi\":\"636010000000100\",\"hasSim\":true,"
+                    + "\"simChange\":null,\"activation\":{\"hoursAgo\":300}}]");
+            return;
+        }
+        if (args.length == 2 && "--ts43".equals(args[0])) {
+            ts43Cases(Path.of(args[1]));
+            System.out.println(failures == 0 ? "ALL OK" : failures + " FAILURE(S)");
+            System.exit(failures == 0 ? 0 : 1);
+        }
         if (args.length != 1) {
-            System.err.println("usage: Nv2AndroidE2E <keys dir> | --emit-client <keys dir>");
+            System.err.println("usage: Nv2AndroidE2E <keys dir> | --emit-client <keys dir>"
+                    + " | --emit-subscribers x | --ts43 <run dir>");
             System.exit(2);
         }
         Path keys = Path.of(args[0]);

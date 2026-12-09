@@ -407,5 +407,64 @@ Decisions the shared contract left open:
   `invalid_client` and `invalid_dpop_proof` included: the device then runs v1, whose
   `complete` hits the same client error and surfaces it to the bank.
 
-Still open: a real operator token source on a handset (carrier privileges, section 6), and
-the reference login backend (`sdk/bank-backend/README.md`) has no v2 endpoint yet.
+Still open: a real operator token source on a handset (carrier privileges, section 6).
+Update 2026-12-10: the reference login backend serves `POST /api/login/operator-token`, and
+`Ts43TokenSource` (next dated section) is the token source for an app that holds carrier privileges.
+
+## Ts43TokenSource: a real v2 source (2026-12-10)
+
+Owner decision of 2026-12-09: SIM-based (v2) first needs a real source of the TS.43
+temporary token, production-grade, unit-tested, run end to end in the lab, with a device
+test list for what only hardware proves. Added (all `sdk/ue-android`, Java 8, no
+dependency, no thread, no logging):
+
+- `IccAuthenticator` — the SIM seam: `subscriberId()` and one `authenticate(RAND, AUTN)`
+  per Challenge, answering `success(RES, CK, IK)`, `synchronisationFailure(AUTS)`,
+  `authenticationRejected()`, or throwing. `toString()` names the outcome only; `wipe()`.
+- `TelephonyIccAuthenticator` — `TelephonyManager` by reflection (`createForSubscriptionId`
+  for a chosen SIM): `getIccAuthentication(APPTYPE_USIM = 2, AUTHTYPE_EAP_AKA = 129, …)`
+  (constants from the Android reference page, read from the framework at run time) with
+  the command data and the 'DB' / 'DC' answers of 3GPP TS 31.102 V17.18.0 §7.1.2.1; a
+  null answer is Authentication-Reject; a `SecurityException` is an `IOException` naming
+  the missing carrier privilege.
+- `Ts43TokenSource` — the TS.43 v13.0 client: round 1 `GET ?EAP_ID=0<IMSI>@<realm>` with
+  the Table 4 parameters (2.8.1 Figure 2), relay POSTs under the session cookie, the
+  XML `TOKEN` (2.9), then `AcquireTemporaryToken` (6.4.6, 6.5.7 Table 48, Table 38
+  `OperationResult`). EAP-AKA peer written from RFC 4187: §8.1 attribute format, §9.3
+  order (AT_RAND/AT_AUTN to the card first, then keys and AT_MAC), §9.4 (AT_RES only
+  after AT_MAC verified), §9.5, §9.6, §9.9/§10.20, §10.13 AT_CHECKCODE over the
+  AKA-Identity rounds, §7 + Appendix A key generator (SHA-1 compression written out, FIPS
+  186-2 published vector in the tests), Notification with the P bit as the §10.19 codes
+  use it. AuthToken kept in memory per IMSI (2.8.5); 511 → one full EAP-AKA again.
+
+Outcome → `SilentLogin` code: token → v2 tried; `null` (no SIM, foreign SIM, 403,
+EAP-Failure, card rejected AUTN, `OperationResult` ≠ 1) → `no_token`; `IOException`
+(transport, 3xx/400/405/406/5xx, malformed answer, server AT_MAC or AT_CHECKCODE wrong,
+card failure, no carrier privilege) → `token_source_failed`. Both fall back to v1.
+
+Tests, each seen failing first against a skeleton (`fetch()` threw "not implemented"):
+`Ts43TokenSourceTest` 20 (17 red; `malformedRelayJson…`, `aDocumentWithoutAuthentication…`
+and `serviceUnavailableAndRedirects…` passed against the skeleton because it threw an
+`IOException` anyway — they guard the error mapping only), `TelephonyIccAuthenticatorTest`
+11 (8 red; the malformed-answer, no-telephony and `toString` tests passed against the
+skeleton), `MilenageCardTest` 2 (a test helper: TS 35.208 sets 1, 3, 4). ue-android: 251
+tests. End to end, `scripts/android-ts43-e2e.sh` against the packaged dists, the HLR
+simulator (MAP SAI, MILENAGE) and the reference login backend: H `SIM_BASED`, I wrong K →
+`no_token` → `NETWORK`, J resync → `SIM_BASED`; ALL PASS, 4 vectors issued.
+
+Decisions the task left open:
+
+- A null from `getIccAuthentication` is Authentication-Reject, not an error: the platform
+  folds the card's '98 62' into null, and either way nothing authenticates.
+- A refused server (AT_MAC, AT_CHECKCODE) is `token_source_failed`, not `no_token`: the
+  peer sends AKA-Client-Error and then throws whatever the server answers.
+- A failing card: AKA-Client-Error is sent best effort, then the card's `IOException`.
+- `vers=0` (the client holds no configuration); no `GID1`; `User-Agent` is
+  `PRD-TS43 term-<vendor>/<model> OS-Android/<release>` (2.2.1, no client product).
+- The XML document is read by a scanner, not the DOM factory (Android's refuses the
+  hardening features); a DTD or entity declaration is refused.
+- `TemporaryTokenExpiry` must be present but is not parsed (`java.time` needs API 26); the
+  gateway checks expiry and single use.
+
+Still unproven on hardware: the twelve items of the README's device test list
+("A real v2 source: Ts43TokenSource").

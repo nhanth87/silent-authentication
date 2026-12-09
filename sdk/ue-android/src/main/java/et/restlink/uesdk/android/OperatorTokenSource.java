@@ -21,8 +21,9 @@ import java.io.IOException;
  * carrier privileges for the SIM may call (the operator's own app, or one the
  * operator signs into its UICC access rules). A bank app has no such privilege,
  * so it gets the token from whatever the operator provides — an operator app, an
- * OS credential service, or in the lab the Restlink entitlement server. The SDK
- * takes the result and never pretends to compute it.</p>
+ * OS credential service, or in the lab the Restlink entitlement server. An app
+ * that does hold carrier privileges can use {@link Ts43TokenSource}, which runs
+ * the TS.43 exchange with the SIM through {@code getIccAuthentication()}.</p>
  *
  * <p><strong>Not for the Android Digital Credentials API.</strong> What
  * {@code CredentialManager} returns ({@link DigitalCredentialResponse}) is an

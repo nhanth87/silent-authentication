@@ -850,8 +850,9 @@ SilentLogin.Result<LoginAnswer> r = login.run(new SilentLogin.Backend<LoginAnswe
 On the bank's side, `NumberVerificationBackend.verifyWithOperatorToken(token, phone)`
 ([`sdk/bank-backend`](../bank-backend/README.md)) is the v2 call: `TRUE` / `FALSE`, or `null`
 when the gateway refused the token grant — the backend then answers "unusable" and the SDK
-falls back. The reference login backend does not have a v2 endpoint yet; the names above
-(`presentOperatorToken`, …) are the app's own.
+falls back. The reference login backend serves it as `POST /api/login/operator-token`
+([reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides));
+the names above (`presentOperatorToken`, …) are the app's own.
 
 | Rule | |
 |---|---|
@@ -867,6 +868,125 @@ falls back. The reference login backend does not have a v2 endpoint yet; the nam
 Tests: `SilentLoginTest` (22, fakes for every row above); end to end: cases F-G of
 `scripts/sdk-nv2-e2e.sh` (lab operator token → `SIM_BASED`; a garbage token →
 `token_unusable` → network login on the cell bearer → `NETWORK`).
+
+### A real v2 source: Ts43TokenSource
+
+`Ts43TokenSource` is an `OperatorTokenSource` that gets the GSMA TS.43 temporary token
+itself: it runs the entitlement protocol against the operator's entitlement server (ECS)
+with the SIM as the credential. It is for an app that holds **carrier privileges** for the
+SIM (below); every other app keeps an operator-provided source or the Digital Credentials
+API. Zero dependencies, Java 8 bytecode, no thread of its own: `fetch()` blocks like the rest
+of the SDK (`SilentLogin` calls it on its worker thread, inside the v2 budget).
+
+```
+ GET  ECS?EAP_ID=0<IMSI>@<realm>&terminal_id&app=ap2014…  Accept: eap-relay   TS.43 2.8.1 Fig. 2
+    ◄ 200 {"eap-relay-packet": EAP-Request/AKA-Challenge} + Set-Cookie
+       card.authenticate(RAND, AUTN) ─► RES/CK/IK │ AUTS │ rejected     TS 31.102 §7.1.2.1
+ POST {"eap-relay-packet": EAP-Response/AKA-Challenge}  Cookie           RFC 4187 §9.4
+       (AKA-Synchronization-Failure with AT_AUTS → a new Challenge, same cookie; §9.6)
+    ◄ 200 text/vnd.wap.connectivity-xml   TOKEN.token = AuthToken        TS.43 2.8.1, 2.9
+ GET  ECS?IMSI&token=AuthToken&operation=AcquireTemporaryToken&operation_targets=GetPhoneNumber
+    ◄ 200 connectivity-xml  APPLICATION ap2014: OperationResult=1, TemporaryToken,
+                            TemporaryTokenExpiry                        TS.43 6.4.6, 6.5.7
+ ─► fetch() returns the TemporaryToken ─► SilentLogin ─► bank backend ─► gateway
+```
+
+```java
+// One instance per SIM; reuse it: it keeps the AuthToken in memory (TS.43 2.8.5), so the
+// next login needs no new authentication vector until the ECS answers 511.
+Ts43TokenSource tokens = Ts43TokenSource.builder(
+                "https://entitlement.operator.example/ts43",            // agreed with the operator
+                TelephonyIccAuthenticator.forDefaultSubscription(context)) // or forSubscription(ctx, subId)
+        .homeNetwork("636", "01")              // MCC, MNC of the operator's IMSIs
+        .terminalId(installationId)            // TS.43 Table 4 terminal_id, as agreed
+        .appName("et.bank.app")                // optional app_name
+        .build();                              // ap2014, GetPhoneNumber, entitlement_version 12.0
+SilentLogin login = SilentLogin.builder(context).operatorTokens(tokens).build();
+```
+
+**What `fetch()` returns, and the `SilentLogin` code it produces.** Both make
+`SilentLogin` fall back to the network-based login.
+
+| Answer | When | `simReason` |
+|---|---|---|
+| the temporary token | `OperationResult` 1 with `TemporaryToken` and `TemporaryTokenExpiry` | — (v2 tried) |
+| `null` | no SIM / not ready; a SIM of another network (IMSI not under `homeNetwork`); HTTP 403; EAP-Failure in the relay; the card rejected AUTN (AKA-Authentication-Reject, then 403); `OperationResult` other than 1 | `no_token` |
+| `IOException` | transport error or timeout; 3xx (never followed), 400, 405, 406, 5xx (with `Retry-After`); malformed JSON, base64, EAP packet or XML; a document before EAP-AKA completed; the server's **AT_MAC** or **AT_CHECKCODE** did not verify (the peer answers AKA-Client-Error and never sends AT_RES); the card failed; no carrier privilege | `token_source_failed` |
+
+**Who may call `getIccAuthentication`.** `TelephonyIccAuthenticator` calls
+`TelephonyManager.getIccAuthentication(APPTYPE_USIM, AUTHTYPE_EAP_AKA, base64(16|RAND|16|AUTN))`
+and `getSubscriberId()`. Android lets only an app with **carrier privileges** for that SIM
+make these calls (or a holder of permissions that only system apps get). Carrier privileges
+come from the **SIM**: the operator writes an access rule into the UICC — the ARA-M applet,
+or the ARF file when there is no ARA-M — naming the SHA-256 hash of the app's signing
+certificate (and optionally its package name). So:
+
+- the operator must add the **release** signing certificate of the bank app to the access
+  rules of the SIMs it sells (an OTA update for SIMs in the field), and keep it there when
+  the bank rotates the key;
+- `TelephonyManager.hasCarrierPrivileges()` tells the app whether the rule matched; a debug
+  build, a sideloaded build or another operator's SIM has none, and `fetch()` then throws
+  "… refused: the app holds no carrier privilege for this SIM" (`token_source_failed`);
+- a null answer from the card (the USIM's '98 62', incorrect MAC, among others) is reported
+  as Authentication-Reject: it never authenticates.
+
+**What the bank agrees with the operator** (none of it can be discovered on the device):
+
+1. the ECS URL (`https`, one URL for EAP-AKA and AcquireTemporaryToken — guide Annex A);
+2. the home network (MCC, MNC) and the **NAI realm**: default
+   `nai.epc.mnc<MNC>.mcc<MCC>.3gppnetwork.org` (MNC padded to three digits), or the
+   operator's own via `.realm(…)` (RFC 4187 §4.1.1.5: the operator chooses it);
+3. the AppID (`ap2014`) and `operation_targets` (`GetPhoneNumber`) the ECS grants this app,
+   the `entitlement_version` it serves, and what `terminal_id` and `app_name` it expects;
+4. the access rule (certificate hash, package) on its SIMs, and an OTA plan for SIMs in use;
+5. that the gateway accepts the resulting token from the bank backend
+   (`sub=operatortoken:<token>`), and the ECS rate limits per subscriber.
+
+**Tests.** `Ts43TokenSourceTest` (20, a stub ECS on `com.sun.net.httpserver` with a
+MILENAGE AuC: happy path, AuthToken reuse and 511, resync, AKA-Identity round with
+AT_CHECKCODE, 403, EAP-Failure, wrong card, `OperationResult` 102, foreign SIM, malformed
+JSON, server MAC failure, redirects and 503, card failure, https rule, nothing secret in
+`toString()` or messages, the `SilentLogin` code of each outcome, the FIPS 186-2 vector of
+the key generator); `TelephonyIccAuthenticatorTest` (11, fake `TelephonyManager`: the
+command data, 'DB' and 'DC' answers, Kc, null, `SecurityException`, malformed answers, dual
+SIM); `MilenageCardTest` (TS 35.208 sets 1, 3, 4). End to end:
+`scripts/android-ts43-e2e.sh` — packaged sas-ecs `/ts43` with MAP SAI to the HLR simulator,
+packaged sas-camara, the reference login backend: H (test card → `/api/login/operator-token`
+→ `SIM_BASED`, `loginSuccess` true), I (another subscriber's K → `no_token` → v1 on the cell
+bearer → `NETWORK`, `loginSuccess` true), J (card SQN ahead → AUTS → resync → `SIM_BASED`).
+The card there is `MilenageCard` (test sources), K/OPc of the simulator's lab subscriber.
+
+**Device test list** — what only a real handset, SIM and ECS can prove (none of it is
+proven yet):
+
+1. Release build with the operator's access rule on the SIM: `hasCarrierPrivileges()` is
+   true; the same build on a SIM without the rule, and a debug build, get
+   `token_source_failed` with the carrier-privilege message.
+2. `getSubscriberId()` returns the IMSI with the privilege on Android 10 and later, and
+   throws `SecurityException` without it.
+3. `getIccAuthentication(2, 129, …)` on the operator's USIM returns base64 of a 'DB'
+   answer (RES 4–16 octets, CK and IK 16), with and without Kc (service n°27), and nothing
+   else (no status word appended by the modem).
+4. A Challenge whose AUTN does not verify (another network's vector) makes the platform
+   return null → Authentication-Reject → 403 → `no_token`.
+5. Resynchronisation on a real USIM: force an SQN mismatch at the HSS/HLR (replayed
+   vector, or an HSS-side SQN reset) → 'DC' with a 14-octet AUTS → AT_AUTS → the second
+   Challenge is accepted in the same HTTP session.
+6. Dual SIM: `forSubscription(subId)` asks the chosen SIM only; the other SIM's IMSI
+   (another operator) yields `null` without any request.
+7. eSIM profiles: the same calls on an eUICC profile of the operator.
+8. Wi-Fi only (mobile data off) and cellular only: the full run, cookie kept across the
+   POST, within the 10 s v2 budget on a slow link.
+9. The operator's real ECS: TLS chain trusted by the device, the `User-Agent` accepted, the
+   realm and `terminal_id` accepted; 403, 511 and 503 + `Retry-After` handled as above.
+10. AuthToken reuse: a second login within the AuthToken lifetime costs no vector; after
+    expiry (511) a full EAP-AKA runs once.
+11. The temporary token reaches the gateway through the bank backend and is accepted
+    once; a second use is refused (`token_unusable` → v1).
+12. Android levels 24–28 (the minSdk range): `getIccAuthentication` and
+    `createForSubscriptionId` reachable by reflection (the reference page in use gives no
+    API level for them), and a device without `FEATURE_TELEPHONY_SUBSCRIPTION`
+    (`token_source_failed`, then v1).
 
 ## CAMARA Number Verification v2 (reference)
 

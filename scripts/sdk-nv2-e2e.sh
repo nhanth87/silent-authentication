@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # CAMARA NV v2 device SDKs end to end against the PACKAGED dists.
 #
-#   ./scripts/sdk-nv2-e2e.sh            # needs dist/ + dist-ecs/ + ue-sdk-android
-#                                       # and bank-backend-sdk compiled (target/classes)
+#   ./scripts/sdk-nv2-e2e.sh            # needs dist/ + dist-ecs/ and the SDKs built and
+#                                       # tested (mvn -o -f sdk/pom.xml test: target/classes,
+#                                       # ue-android target/test-classes)
 #
 # Runs in a private user + network namespace (no root, no port clash with
 # anything else on the host). Inside it, lo also carries 10.20.30.40 — the
@@ -12,7 +13,8 @@
 #
 #   Android SDK (JVM): scripts/sdk-e2e/Nv2AndroidE2E.java   cases A-G
 #                      (F-G: SilentLogin, SIM-based first, bank-backend-sdk
-#                      presenting the operator token over the JWT bearer grant)
+#                      presenting the operator token over the JWT bearer grant;
+#                      the real TS.43 source runs in scripts/android-ts43-e2e.sh)
 #   Web SDK (node):    scripts/sdk-e2e/nv2-web-e2e.mjs      cases A-D
 # The iOS SDK has no runtime here (Network.framework is Apple-only); its unit
 # tests run on Linux with `swift test` (see sdk/ue-ios/README.md).
@@ -29,8 +31,17 @@ mkdir -p "$LOGS"
 JAVA_HOME="${JAVA_HOME:-$HOME/.local/share/mise/installs/java/zulu-25}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 
-CP="$ROOT/sdk/ue-android/target/classes:$ROOT/sdk/bank-backend/target/classes"
-ANDROID_E2E="$ROOT/scripts/sdk-e2e/Nv2AndroidE2E.java"
+# The driver shares its file with the TS.43 cases of scripts/android-ts43-e2e.sh, which use the
+# reference login backend and the SDK's MILENAGE test card: it is compiled with both, not
+# launched as a single source file.
+JACKSON=$(ls "$HOME"/.m2/repository/com/fasterxml/jackson/core/jackson-{databind,core,annotations}/2.*/jackson-*-2.*.jar 2>/dev/null \
+  | grep -v -E 'sources|javadoc' | sort -V | awk -F/ '{k=$(NF-2)} {last[k]=$0} END {for (k in last) print last[k]}' | paste -sd:)
+SDK_CP="$ROOT/sdk/ue-android/target/classes:$ROOT/sdk/ue-android/target/test-classes:$ROOT/sdk/bank-backend/target/classes:$JACKSON"
+mkdir -p "$LOGS/classes"
+javac -nowarn -d "$LOGS/classes" -cp "$SDK_CP" "$ROOT"/scripts/sdk-e2e/login-backend/com/bank/login/*.java \
+  "$ROOT/scripts/sdk-e2e/Nv2AndroidE2E.java" 2>"$LOGS/javac.log" || { cat "$LOGS/javac.log"; exit 2; }
+CP="$LOGS/classes:$SDK_CP"
+ANDROID_E2E=Nv2AndroidE2E
 # bank-sl: the SilentLogin cases' client (private_key_jwt, JWT bearer grant); its key stays under $LOGS/keys
 SILENT_CLIENT=$(java -cp "$CP" "$ANDROID_E2E" --emit-client "$LOGS/keys") || { echo "cannot generate the client key"; exit 2; }
 CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:openid:params:grant-type:ciba"],"redirect_uris":["https://bank.example/cb"],"scopes":["number-verification:verify","sim-swap:check"],"purposes":["dpv:FraudPreventionAndDetection"]},'"$SILENT_CLIENT"']}'
