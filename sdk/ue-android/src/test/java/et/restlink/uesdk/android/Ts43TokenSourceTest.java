@@ -77,6 +77,28 @@ class Ts43TokenSourceTest {
     // ------------------------------------------------------------------ the happy path
 
     @Test
+    void withTheTelephonyCardTheHomeNetworkIsReadFromTheSim() throws IOException {
+        // A bank app does not know the subscriber's network in advance: with the Telephony
+        // adapter, homeNetwork may be left out and is read from getSimOperator at fetch time.
+        TelephonyIccAuthenticatorTest.FakeTelephony tm = new TelephonyIccAuthenticatorTest.FakeTelephony();
+        TelephonyIccAuthenticator sim = TelephonyIccAuthenticator.forDefaultSubscription(
+                new TelephonyIccAuthenticatorTest.FakeContext(tm));
+        Ts43TokenSource source = Ts43TokenSource.builder("https://ecs.example/ts43", sim)
+                .terminalId("t").build();                       // no homeNetwork(): no exception
+        tm.simOperator = "";
+        assertNull(source.fetch(), "no SIM operator: no token, nothing sent");
+        tm.simOperator = "65502";                               // a SIM of another network than its IMSI
+        tm.imsi = "655010000000001";
+        assertNull(source.fetch(), "the IMSI is not of the SIM's home network: no token");
+    }
+
+    @Test
+    void anyOtherCardStillNeedsTheHomeNetwork() {
+        assertThrows(IllegalArgumentException.class, () -> Ts43TokenSource.builder(
+                "https://ecs.example/ts43", card()).terminalId("t").build());
+    }
+
+    @Test
     void eapAkaThenAcquireTemporaryTokenReturnsTheToken() throws IOException {
         MilenageCard card = card();
         String token = source(card).build().fetch();

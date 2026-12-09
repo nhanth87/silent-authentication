@@ -90,6 +90,20 @@ public final class TelephonyIccAuthenticator implements IccAuthenticator {
         return new TelephonyIccAuthenticator(context, subscriptionId);
     }
 
+    /**
+     * The SIM's home network, {@code [mcc, mnc]}, from {@code TelephonyManager.getSimOperator()}
+     * (MCC + MNC of the SIM, 5 or 6 digits; readable without any permission); null when there is
+     * no SIM or the value is not 5 or 6 digits.
+     */
+    public String[] homeNetwork() throws IOException {
+        Object op = invoke(telephony(), "getSimOperator", new Class<?>[0], new Object[0]);
+        if (!(op instanceof String) || !((String) op).matches("[0-9]{5,6}")) {
+            return null;
+        }
+        String s = (String) op;
+        return new String[] {s.substring(0, 3), s.substring(3)};
+    }
+
     @Override
     public String subscriberId() throws IOException {
         Object imsi = invoke(telephony(), "getSubscriberId", new Class<?>[0], new Object[0]);

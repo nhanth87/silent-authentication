@@ -54,6 +54,12 @@ class TelephonyIccAuthenticatorTest {
             return imsi;
         }
 
+        String simOperator = "65501";
+
+        public String getSimOperator() {
+            return simOperator;
+        }
+
         public Object createForSubscriptionId(int subscriptionId) {
             return perSubscription.get(subscriptionId);
         }
@@ -111,6 +117,18 @@ class TelephonyIccAuthenticatorTest {
 
     FakeTelephony tm = new FakeTelephony();
     TelephonyIccAuthenticator sim = TelephonyIccAuthenticator.forDefaultSubscription(new FakeContext(tm));
+
+    @Test
+    void theHomeNetworkComesFromTheSimOperator() throws IOException {
+        // getSimOperator: MCC+MNC of the SIM, readable without any permission.
+        assertArrayEquals(new String[] {"655", "01"}, sim.homeNetwork());
+        tm.simOperator = "310260";
+        assertArrayEquals(new String[] {"310", "260"}, sim.homeNetwork());
+        tm.simOperator = "";
+        assertNull(sim.homeNetwork(), "no SIM");
+        tm.simOperator = "65a01";
+        assertNull(sim.homeNetwork(), "not digits");
+    }
 
     @Test
     void successIsDbWithResCkIk() throws IOException {

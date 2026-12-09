@@ -128,8 +128,8 @@ public final class Ts43TokenSource implements OperatorTokenSource {
         this.mnc = b.mnc;
         // TS 23.003 §19.3.2 (Root NAI), the form Annex A of the carrier onboarding guide
         // shows: nai.epc.mnc<MNC>.mcc<MCC>.3gppnetwork.org, the MNC padded to three digits.
-        this.realm = b.realm != null ? b.realm
-                : "nai.epc.mnc" + (b.mnc.length() == 2 ? "0" + b.mnc : b.mnc) + ".mcc" + b.mcc + ".3gppnetwork.org";
+        // Null when the home network is read from the SIM at fetch time (Telephony card only).
+        this.realm = b.realm != null ? b.realm : b.mcc == null ? null : defaultRealm(b.mcc, b.mnc);
         this.terminalId = b.terminalId;
         this.terminalVendor = b.vendor != null ? b.vendor : buildField("android.os.Build", "MANUFACTURER");
         this.terminalModel = b.model != null ? b.model : buildField("android.os.Build", "MODEL");
@@ -163,8 +163,24 @@ public final class Ts43TokenSource implements OperatorTokenSource {
      * @return the temporary token, or null when the operator gives none (see the class table)
      * @throws IOException on a transport failure, a malformed or unverifiable answer, or a card failure
      */
+    private static String defaultRealm(String mcc, String mnc) {
+        return "nai.epc.mnc" + (mnc.length() == 2 ? "0" + mnc : mnc) + ".mcc" + mcc + ".3gppnetwork.org";
+    }
+
     @Override
     public String fetch() throws IOException {
+        String mcc = this.mcc;
+        String mnc = this.mnc;
+        if (mcc == null) {
+            // homeNetwork() was not configured: read it from the SIM (builder allows this only
+            // for the Telephony card). No SIM, or no readable operator: no token, nothing sent.
+            String[] home = ((TelephonyIccAuthenticator) card).homeNetwork();
+            if (home == null) {
+                return null;
+            }
+            mcc = home[0];
+            mnc = home[1];
+        }
         String imsi = card.subscriberId();
         if (imsi == null || imsi.isEmpty()) {
             return null;
@@ -188,7 +204,7 @@ public final class Ts43TokenSource implements OperatorTokenSource {
             }
             forgetAuthToken();
         }
-        String fresh = authenticate(imsi);
+        String fresh = authenticate(imsi, realm != null ? realm : defaultRealm(mcc, mnc));
         if (fresh == null) {
             return null;
         }
@@ -224,7 +240,7 @@ public final class Ts43TokenSource implements OperatorTokenSource {
     // ============================================================== step 1: EAP-AKA
 
     /** @return the AuthToken, or null when the server refused the subscriber */
-    private String authenticate(String imsi) throws IOException {
+    private String authenticate(String imsi, String realm) throws IOException {
         Peer peer = new Peer(("0" + imsi + "@" + realm).getBytes("UTF-8"), card);
         Cookies cookies = new Cookies();
         try {
@@ -1431,8 +1447,10 @@ public final class Ts43TokenSource implements OperatorTokenSource {
                     || parsed.getRef() != null || parsed.getUserInfo() != null) {
                 throw new IllegalArgumentException("the entitlement server URL must be a host and a path only");
             }
-            if (mcc == null || !mcc.matches("[0-9]{3}") || mnc == null || !mnc.matches("[0-9]{2,3}")) {
-                throw new IllegalArgumentException("homeNetwork(mcc, mnc) is required: 3 digits and 2 or 3");
+            boolean fromSim = mcc == null && mnc == null && card instanceof TelephonyIccAuthenticator;
+            if (!fromSim && (mcc == null || !mcc.matches("[0-9]{3}") || mnc == null || !mnc.matches("[0-9]{2,3}"))) {
+                throw new IllegalArgumentException("homeNetwork(mcc, mnc) is required (3 digits and 2 or 3)"
+                        + " unless the card is a TelephonyIccAuthenticator, which reads it from the SIM");
             }
             if (realm != null && !realm.matches("[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")) {
                 throw new IllegalArgumentException("the realm must be a DNS name");

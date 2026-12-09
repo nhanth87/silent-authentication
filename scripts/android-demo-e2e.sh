@@ -89,7 +89,7 @@ export -f adb
 SNAPSHOT=sa-e2e-sw
 SNAPSHOT_DIR="$HOME/.android/avd/sa-demo.avd/snapshots/$SNAPSHOT"
 T0=$(date +%s)
-declare -A RESULT
+declare -A RESULT=()
 phase() { echo "$(printf '%4ss' $(( $(date +%s) - T0 )))  $*" | tee -a "$OUT/timing.txt"; }
 
 ip link set lo up
@@ -198,7 +198,13 @@ emulator_ready() { # once: boot, radio, app; saves the snapshot after a cold boo
     adb emu avd snapshot save "$SNAPSHOT" > "$OUT/snapshot-save.log" 2>&1
     phase "snapshot $SNAPSHOT saved"
   fi
-  ADB_TIMEOUT=90 adb install -r "$APK" > "$OUT/adb-install.log" 2>&1 || { cat "$OUT/adb-install.log"; exit 2; }
+  if ! ADB_TIMEOUT=90 adb install -r "$APK" > "$OUT/adb-install.log" 2>&1; then
+    # An APK signed with another key (an older build in the emulator snapshot) cannot be updated
+    # in place: remove it and install again. Any other failure stops the run.
+    grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE "$OUT/adb-install.log" || { cat "$OUT/adb-install.log"; exit 2; }
+    adb uninstall et.restlink.demo >> "$OUT/adb-install.log" 2>&1
+    ADB_TIMEOUT=90 adb install "$APK" >> "$OUT/adb-install.log" 2>&1 || { cat "$OUT/adb-install.log"; exit 2; }
+  fi
   EMU_READY=1
   phase "emulator ready: cellular up, app installed"
 }
@@ -289,8 +295,14 @@ run() { # profile, id, title, phone, expected-prefix
   # down crashed the emulator's GPU layer (gfxstream "null ctx").
   adb exec-out screencap -p > "$P_OUT/scenario-$id.png"
   if [[ -n "$got" && "$got" == "$5"* ]]; then RESULT[$core.$id]="PASS  $got"
-  else RESULT[$core.$id]="FAIL  ${got:-<no result in 30 s>}  (expected: $5…)"; rc=1; fi
+  else
+    RESULT[$core.$id]="FAIL  ${got:-<no result in 30 s>}  (expected: $5…)"; rc=1
+    # Keep the app's crash, if any: without it a crash only shows as "no result".
+    adb logcat -d -b crash -b main -s AndroidRuntime:E SilentAuthDemo:I 2>/dev/null > "$P_OUT/logcat-$id.txt"
+  fi
   echo "[$(date +%T.%3N)] $id ${RESULT[$core.$id]}" >> "$LOGS/scenarios.log"
+  # Which login path answered and why v2 was not used (SilentLogin; no token, code or URL in it).
+  adb logcat -d -s SilentAuthDemo:I 2>/dev/null | sed -n 's/.*\(SILENTLOGIN .*\)/    \1/p' | tr -d '\r' >> "$LOGS/scenarios.log"
   phase "[$core] $id ${RESULT[$core.$id]%%  *}"
   kill -0 "$PID_EMU" 2>/dev/null || { phase "emulator crashed; stopping (see $OUT/emulator.log)"; exit 1; }
 }

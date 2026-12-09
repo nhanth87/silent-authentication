@@ -897,12 +897,21 @@ of the SDK (`SilentLogin` calls it on its worker thread, inside the v2 budget).
 Ts43TokenSource tokens = Ts43TokenSource.builder(
                 "https://entitlement.operator.example/ts43",            // agreed with the operator
                 TelephonyIccAuthenticator.forDefaultSubscription(context)) // or forSubscription(ctx, subId)
-        .homeNetwork("636", "01")              // MCC, MNC of the operator's IMSIs
-        .terminalId(installationId)            // TS.43 Table 4 terminal_id, as agreed
+        .terminalId(installationId)            // TS.43 Table 4 terminal_id: required; a random id
+                                               // kept per install is enough (no IMEI needed)
         .appName("et.bank.app")                // optional app_name
         .build();                              // ap2014, GetPhoneNumber, entitlement_version 12.0
 SilentLogin login = SilentLogin.builder(context).operatorTokens(tokens).build();
 ```
+
+`homeNetwork(mcc, mnc)` is optional with `TelephonyIccAuthenticator`: the SDK reads MCC and MNC
+from the SIM at fetch time (`getSimOperator()`, no permission). No SIM, or no readable operator,
+means no token (`no_token`) and nothing is sent. Any other `IccAuthenticator` needs
+`homeNetwork(...)`. A configuration error (no `terminalId`, a non-https server) is an
+`IllegalArgumentException` from `build()`: build the source once, where such an error shows up in
+development, not inside the login call. On an emulator or a phone whose SIM does not list the app,
+`getSubscriberId()` is refused and every login ends with `token_source_failed` and v1: that is the
+expected result (checked on the Android emulator, 2026-12-10).
 
 **What `fetch()` returns, and the `SilentLogin` code it produces.** Both make
 `SilentLogin` fall back to the network-based login.
