@@ -651,6 +651,103 @@ On iOS the token can only come from the **operator**:
   default and the round trip have not run on a device. The logic is tested on Linux with an injected
   `open`.
 
+### The operator's App Clip: `AppClipTokenResponder`
+
+The other half of the exchange, for the **operator's** App Clip. It reads the invocation the bank
+app's `AppClipOperatorTokenSource` opened, asks the operator's own token client, and opens the bank's
+return URL with the answer.
+
+```
+ iOS ──NSUserActivity (browsing web, webpageURL)──► App Clip
+       https://clip.operator.example/nv?channel=bank&return_uri=<bank return URL>&state=<bank state>
+ responder.invocation(from:)  ─► refused? open NOTHING, ask for no token
+ token closure (operator's carrier-token / TS.43 client)
+   token      ─► open <return URL>?state=<same>&token=<token>
+   nil/blank  ─► open <return URL>?state=<same>&error=access_denied
+   throws / longer than 4096 bytes ─► open <return URL>?state=<same>&error=server_error
+```
+
+What the operator wires:
+
+1. **The App Clip experience.** An App Clip experience (App Store Connect) for the invocation URL
+   prefix the banks are given (`https://clip.operator.example/nv`), and the `appclips` entry for the
+   App Clip in the Associated Domains (AASA) file on that host, with the App Clip's
+   `com.apple.developer.associated-domains` entitlement listing `appclips:clip.operator.example`.
+2. **The allow-list.** Every bank's registered return URL (https, a host, no userinfo, no fragment).
+   `return_uri` must equal one entry: scheme and host without case, the port with 443 filled in, path
+   and query byte for byte — `/sa/return/x`, `/sa/returnx`, `bank.example.evil.example` or an extra
+   query are refused (RFC 9700 §2.1, exact matching). Each bank's return URL must itself be a
+   universal link of the bank app, or iOS opens it in Safari and the bank app never sees the token.
+3. **The token closure.** The operator's own client of its entitlement server; it returns the
+   **bare** temporary token the bank backend presents as `operatortoken:<token>`, nil when there is
+   none, or throws. The responder never logs it and sends it only to an allowed URL.
+4. **The parameter names**, the same `ParameterNames` the banks use (defaults `return_uri`, `state`,
+   `token`, `error`).
+
+```swift
+import SwiftUI
+import UESDK
+
+@main
+struct OperatorClip: App {
+    let responder = try! AppClipTokenResponder(
+        allowedReturnURLs: [URL(string: "https://bank.example/silent-auth/return")!],
+        open: { url in await UIApplication.shared.open(url) })
+
+    var body: some Scene {
+        WindowGroup { ClipView() }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                Task {
+                    let outcome = await responder.respond(to: activity,
+                                                          token: { try await carrierTokens.temporaryToken() })   // the operator's own client
+                    // outcome.kind: token / access_denied / server_error / refused (nothing opened)
+                }
+            }
+    }
+}
+```
+
+Refused, with nothing opened: `return_uri` missing, not https, not on the list, with userinfo or a
+fragment; `state` missing, not base64url (RFC 4648 §5 alphabet, no padding) or longer than 128
+characters; **any** query parameter given twice; an invocation URL that is not https; an
+`NSUserActivity` that is not `NSUserActivityTypeBrowsingWeb` or has no URL. Redirecting anywhere else
+would turn the App Clip into an open redirector carrying a subscriber's token (RFC 9700 §4.11.1). The
+error codes are the OAuth 2.0 ones (`access_denied`, `server_error`); the bank's source treats every
+error as "no token" and `SilentLogin` goes on with the network path at once (`no_token`). `state` is
+echoed unchanged; the bank checks it. `Invocation` and `Outcome` print the return host and the
+outcome only, never the state or the token.
+
+**Tested here.** `AppClipTokenResponderTests` (every rule), `AppClipRoundTripTests` (source ↔
+responder ↔ `SilentLogin`: the token reaches the bank; wrong allow-list → nothing sent →
+`token_source_timeout` → v1; `access_denied` / `server_error` → `no_token` → v1 at once; a forged
+`state` on the way back is ignored by the bank app; an unredeemable token → `token_unusable` → v1),
+and end to end against the packaged servers with `scripts/ios-appclip-e2e.sh` (the token closure
+fetches a lab operator token from sas-ecs, the reference bank backend presents it to sas-camara):
+path `SIM_BASED`, `loginSuccess` true; an unusable token → the bank answers `tokenUnusable` → v1,
+which on Linux stops at `cellular_unavailable`.
+
+**Device test list** (only real hardware proves these):
+
+1. The App Clip card appears when the bank app opens the operator URL (App Clip experience + AASA
+   `appclips` entry live), on iOS 18.6 or later with the carrier entitlement.
+2. `onContinueUserActivity(NSUserActivityTypeBrowsingWeb)` delivers `webpageURL` with the bank's
+   `return_uri` and `state` intact (percent-encoding preserved) on first launch and on a warm launch.
+3. The operator's carrier-token client returns a bare temporary token that the gateway redeems
+   (`SIM_BASED`, `loginSuccess` true on the bank's real backend).
+4. `UIApplication.shared.open(<return URL>)` from the App Clip lands in the bank app's `onOpenURL` /
+   universal-link handler, not in Safari (the bank's AASA lists the return path); `outcome.opened` true.
+5. With the bank app not installed, the return URL opens in Safari: nothing is consumed and the token
+   sits only in that Safari history entry — confirm the operator accepts that, or require the bank
+   app's presence before invoking.
+6. A return URL that is not on the allow-list (edit the invocation by hand from Notes/Messages):
+   the App Clip opens nothing and does not call the operator's token client.
+7. The user dismisses the App Clip card, or leaves the App Clip before it answers: the bank app's
+   `SilentLogin` ends `token_source_timeout` after `simBudget` and runs v1.
+8. The operator's client fails (airplane mode inside the App Clip): `error=server_error` returns at
+   once and the bank app goes on with v1 (`no_token`) without waiting out the budget.
+9. Relaunching the App Clip from the App Library re-delivers the previous invocation URL: the bank
+   app's source has no pending request with that state and ignores the callback.
+
 ## CAMARA Number Verification v2 (reference)
 
 The device half of NV v2: carry the bank backend's OIDC authorization request
@@ -851,7 +948,7 @@ stays `GS_2G3G` (MAP-verifiable) — the SDK never guesses `LTE`/`NR`.
 ```bash
 swift test   # requires the Swift toolchain (macOS/Linux)
 
-# Linux CI without a local toolchain (verified 2026-12-10: 125 run, 3 skipped, 0 failures):
+# Linux CI without a local toolchain (verified 2026-12-10: 199 run, 5 skipped, 0 failures):
 docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/w -w /w swift:5.10-jammy swift test
 ```
 

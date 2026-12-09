@@ -461,8 +461,14 @@ public final class LoginHttp {
         this.login = login;
     }
 
+    /** On every interface; put it behind the bank's TLS front end. */
     public HttpServer start(int port) throws IOException {
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        return start(new InetSocketAddress(port));
+    }
+
+    /** On one address, e.g. {@code new InetSocketAddress("127.0.0.1", 8080)} behind a local proxy. */
+    public HttpServer start(InetSocketAddress address) throws IOException {
+        HttpServer server = HttpServer.create(address, 0);
         server.createContext("/api/login/operator-token", ex -> handle(ex, body -> {
             LoginService.Outcome o = login.withOperatorToken(body.path("phone").asText(),
                     body.path("operatorToken").asText());

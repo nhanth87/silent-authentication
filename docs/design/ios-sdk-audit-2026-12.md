@@ -467,3 +467,77 @@ Not proven, added to section 9:
 
 Evidence: `swift test` in `swift:5.10-jammy` — `Executed 172 tests, with 3 tests skipped
 and 0 failures` (was 141 / 3 / 0).
+
+## The operator App Clip side (2026-12-10) — `AppClipTokenResponder`, round trip, end to end
+
+The section above added the bank-app half of the App Clip exchange. This change adds the
+other half, for the **operator's** App Clip, and runs the round trip end to end against
+the packaged servers. Nothing here obtains a token by itself: the token closure is the
+operator's own client of its entitlement server.
+
+| Added | What it does | File |
+|---|---|---|
+| `AppClipTokenResponder` | `init(allowedReturnURLs:parameterNames:open:)` — the registered bank return URLs (https, host, no userinfo, no fragment, no agreed parameter name in their own query; non-empty list; names non-empty and distinct). `invocation(from: URL)` / `invocation(from: NSUserActivity)` (the latter under `#if canImport(Darwin)`, browsing-web type and a URL required, as `AppClipInvocation`) → `Invocation(returnURL, state)` or `Refused(rule)`. `respond(to:token:)` (URL, activity or `Invocation`) → `Outcome(kind, opened, rule)`. | `Sources/UESDK/AppClipTokenResponder.swift` |
+
+Rules, each with the document opened for it:
+
+| Rule | Source |
+|---|---|
+| `return_uri` must equal an allowed entry: scheme and host case-insensitive, port with the scheme default (443), path and query byte for byte; no prefix, suffix or dot-segment normalisation | Lit. `2025-ietf-rfc9700-oauth-security-bcp.txt` §2.1 (exact string matching of redirect URIs) |
+| A refused invocation opens nothing and does not call the token closure; an `Invocation` read by another responder is checked against this responder's list again | RFC 9700 §4.11.1 (a client must not be an open redirector; redirect only to allowed targets) |
+| No userinfo in `return_uri`; https only (443 default) | RFC 9110 §4.2.4 / §4.2.2, as `AuthorizeURL` already applies them |
+| `state`: present, base64url without padding (alphabet of RFC 4648 §5), ≤ 128 characters, echoed unchanged | Lit. `2015-ietf-rfc7636-pkce.txt` §2 ("Base64url Encoding"); 128 = the spec's bound (the bank's source sends 43) |
+| Any query parameter repeated → refused (reuses `AuthorizeURL.query`) | same rule as the authorization request (RFC 9700 §2.1 spirit; never resolve a second value) |
+| nil / blank token → `error=access_denied`; closure throws (cancellation included) or token > `AppClipOperatorTokenSource.maxTokenLength` → `error=server_error` | OAuth 2.0 authorization error codes, RFC 6749 §4.1.2.1 as RFC 9700 §4.11.2 refers to it (RFC 6749 itself is not in Lit.; the two codes also appear in Lit. `2021-openid-ciba-core-1_0.html` and, for TS.43 failures, Lit. `2026-android-phone-number-verification-implement.txt`) |
+
+Decisions the task did not fix: the rule texts name the parameter by its role
+(`return_uri missing`) whatever the agreed name; a blank token is treated as no token
+(`access_denied`) and an oversized one as `server_error`, so the bank app ends at once
+instead of waiting out `simBudget` for a callback it would ignore; the invocation URL's
+own host is not checked (iOS only delivers URLs of the operator's registered App Clip
+experience to it); the return URL's registered query is kept and `state` + `token` /
+`error` are appended after it.
+
+Tests, written before the code:
+
+- `AppClipTokenResponderTests` (20) — run first against a skeleton whose methods refused
+  everything: 19 red (e.g. `XCTAssertEqual failed: ("Optional("not implemented")") is not
+  equal to ("Optional("return_uri is not an allowed return URL")") -
+  https://bank.example.evil.example/sa/return`; `("refused") is not equal to
+  ("accessDenied")`; `did not throw error - []`). `testARefusedInvocationOpensNothingAndAsksForNoToken`
+  passed against the skeleton (it refused everything) and guards behaviour only.
+- `AppClipRoundTripTests` (5) — source ↔ responder ↔ `SilentLogin`, both halves wired as
+  iOS wires them (`open` of one calls the other). Run against the responder with its answer
+  path replaced by a refusal: 4 red (`("network") is not equal to ("simBased")`; `("[]") is
+  not equal to ("["eyJ.tk-1+x/=&y"]") - the bank did not get the operator's token
+  unchanged`; `("5.0014…") is not less than ("4.0") - the bank waited out its budget on
+  accessDenied`). `testAWrongAllowListSendsNothingBackAndTheNetworkPathRuns` passes against
+  a refusing responder by construction.
+- `AppClipE2ETests` (2, skipped unless `UESDK_E2E_BANK` and `UESDK_E2E_ECS` are set) —
+  `scripts/ios-appclip-e2e.sh` starts the packaged sas-ecs and sas-camara (configured as
+  `scripts/login-backend-e2e.sh` does) and the reference backend
+  (`LoginBackendE2E --serve <port> <dir>`, new) on the host loopback, then runs the tests
+  in `swift:5.10-jammy` with `--network host`. Run 1: the responder's token closure asks
+  sas-ecs `/entitlement/issue` for a lab token, the bank backend presents it (JWT bearer
+  `sub=operatortoken:`) → `SIM_BASED`, `loginSuccess` true with a session. Run 2: the
+  closure returns a token the gateway cannot redeem → the backend answers
+  `{"tokenUnusable":true}` → v1 starts with the backend's real `/authorize` URL → on Linux
+  there is no cellular interface → `Failure(simReason: token_unusable, networkError:
+  cellular_unavailable)`. The script refuses to start when 8085, 8095 or the backend port
+  is taken and stops everything it started by PID.
+
+Evidence: `swift test` in `swift:5.10-jammy` — `Executed 199 tests, with 5 tests skipped
+and 0 failures` (was 172 / 3 / 0; the 2 new skips are the e2e tests without their env);
+`scripts/ios-appclip-e2e.sh` — `IOS APP CLIP E2E: ALL PASS`;
+`scripts/login-backend-e2e.sh` still `LOGIN BACKEND E2E: ALL PASS`.
+
+Not proven, added to section 9:
+
+| # | Test | Expect |
+|---|---|---|
+| T19 | Operator App Clip invoked by the bank app's operator URL (App Clip experience + AASA `appclips` entry, iOS 18.6+, carrier entitlement) | `onContinueUserActivity(NSUserActivityTypeBrowsingWeb)` gets `webpageURL` with `return_uri` and `state` intact, cold and warm launch |
+| T20 | The operator's carrier-token client inside the App Clip | a bare temporary token the gateway redeems: `SIM_BASED`, `loginSuccess` true on the bank's real backend |
+| T21 | `UIApplication.shared.open(<return URL>)` from the App Clip | lands in the bank app's universal-link handler, not Safari; `outcome.opened` true; `handle` consumes it once |
+| T22 | Invocation edited to a return URL not on the list | nothing opened; the token client is not called |
+| T23 | The operator's client fails inside the App Clip (airplane mode) | `error=server_error` at once; the bank app runs v1 with `no_token`, not after `simBudget` |
+| T24 | App Clip relaunched from the App Library (previous invocation URL re-delivered) | the bank app has no pending request with that state; the callback is ignored |

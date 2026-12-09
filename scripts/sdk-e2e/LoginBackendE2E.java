@@ -41,6 +41,10 @@ public class LoginBackendE2E {
             System.out.println("[" + CamaraTestPlan.simRow(MSISDN, 100, null, 300) + "]");
             return;
         }
+        if (args[0].equals("--serve")) {
+            serve(Integer.parseInt(args[1]), Path.of(args[2]));
+            return;
+        }
         Jose bankA = Jose.fromPrivateJwk(Files.readString(Path.of(args[1], "keys", "bank-a.jwk")));
         NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
                 CAM + "/authorize", CAM + "/token", CAM + "/bc-authorize", CAM + "/camara",
@@ -166,6 +170,24 @@ public class LoginBackendE2E {
 
         System.out.println(failures == 0 ? "LOGIN BACKEND E2E: ALL PASS" : "LOGIN BACKEND E2E: " + failures + " FAILED");
         System.exit(failures == 0 ? 0 : 1);
+    }
+
+    /**
+     * {@code --serve <port> <dir>}: the reference backend's HTTP face (LoginHttp) for a device SDK
+     * outside this JVM (scripts/ios-appclip-e2e.sh), configured as {@code --run} configures it:
+     * client bank-a with its key from {@code <dir>/keys}, the tenant key "key-plan", the packaged
+     * gateway on {@link #CAM}. Runs until the process is killed.
+     */
+    static void serve(int port, Path dir) throws Exception {
+        Jose bankA = Jose.fromPrivateJwk(Files.readString(dir.resolve("keys").resolve("bank-a.jwk")));
+        NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
+                CAM + "/authorize", CAM + "/token", CAM + "/bc-authorize", CAM + "/camara",
+                "bank-a", "https://bank.example/cb", Nv2Conformance.PURPOSE, bankA, null, null, "key-plan"));
+        LoginService login = new LoginService(nv, phone -> "bank-session-for-" + phone.substring(phone.length() - 4),
+                CAM, "key-plan");
+        new LoginHttp(login).start(new java.net.InetSocketAddress("127.0.0.1", port));
+        System.out.println("LOGIN BACKEND SERVING on port " + port);
+        Thread.currentThread().join();                   // the HTTP server's own thread does the work
     }
 
     /** The lab gateway trusts an edge proxy's tuple headers; this stands in for that proxy. */
