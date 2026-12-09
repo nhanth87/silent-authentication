@@ -8,120 +8,489 @@ timeout. Devices cannot observe the real CGNAT IP/port, so the body carries
 `ts` plus an optional app-supplied `msisdn`; nulls are omitted
 (`encodeIfPresent`). No authentication logic — approval happens server-side.
 
-## Usage guide: Number Verification and SIM Swap, network-based (v1) and SIM-based (v2)
+## Build a bank login app, step by step
 
-Two parties take part in every flow. This SDK runs on the phone. The bank's server runs
-[`../bank-backend`](../bank-backend/README.md) and makes every CAMARA call. The verdict is the
-answer the **backend** gets from the operator. The app never sees a phone number, an IMSI, a token
-or a verdict it could be fooled into trusting.
+This guide builds the login of a bank app on iOS with **SwiftUI** and this Swift package. It covers
+Number Verification and SIM Swap, what happens when the silent login fails (OTP), and how the phone
+confirms a sign-in on a computer (QR). The app logic (`BankAPI.swift`, `LoginFlow.swift`) was compiled
+against this package. The SwiftUI files need Apple's SDK and were not compiled here; build them in
+Xcode first. The backend calls were run end to end against the packaged Restlink servers. The sample
+needs **iOS 16** (`NavigationStack`, VisionKit scanner); the SDK itself needs iOS 14.
 
-| | Number Verification v2 (`/verify`, `/device-phone-number`) | SIM Swap v2 (`/check`, `/retrieve-date`) |
+```
+ SwiftUI screen ──► bank backend ──► Restlink gateway (operator) ──► HLR/HSS
+   │ 1 tap            /api/login/start   builds the authorization URL (PKCE, state)
+   │ 2 SDK  ─────────────────────────►  /authorize over the CELLULAR interface (NWConnection)
+   │ 3 code+state ──► /api/login/complete
+   │                    ├─ /number-verification/v2/verify   true / false
+   │                    └─ /sim-swap/v2/check                true / false
+   │ 4 ◄── {"loginSuccess":true,"session":…} or {"loginSuccess":false,"next":"OTP"}
+   └ 5 false ─► OTP screen      (computer sign-in: the phone scans the QR and confirms)
+```
+
+Who does what: the **app** shows the screen and runs `authorize` over cellular. The **bank backend**
+keeps the PKCE verifier and state, makes every CAMARA call and decides. The **app never receives a
+phone number, a CAMARA token or a verdict it could be tricked into trusting**: only the bank's
+`loginSuccess` and session.
+
+### Step 0: what you need
+
+| | |
+|---|---|
+| Bank backend | the five endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides) |
+| Gateway values | the operator's Restlink base URL and its `issuer` (discovery document); the app's tenant key for the QR claim |
+| SDK | this package: Xcode → File → Add Package Dependencies… → the repository, product `UESDK` |
+| Capabilities | none for the silent login. `NSCameraUsageDescription` in Info.plist for the QR scanner |
+
+### Step 1: design the login screen
+
+One phone-number field and **one primary button**. The silent login runs only on a tap, and the
+screen has four states:
+
+| State | What the user sees | Buttons |
 |---|---|---|
-| **v1 network-based**: the operator recognises the line from the mobile-data connection | device: `NumberVerification.authorize(_:)` over the cellular interface; backend: `start` → `complete` → `verify` | backend only: `clientCredentials` → `simSwapCheck(token, number, maxAge)` |
-| **v2 SIM-based**: the SIM proves the line (GSMA TS.43), works on Wi-Fi | device: a TS.43 token only from an operator deliverable (see below); backend: `ciba` / `jwtBearer` with `operatortoken:` (or the Aggregator) → `verify` | same as v1: SIM Swap needs no device step |
+| idle | number field, "Sign in with my mobile number" (operator green `#078930`), the hint "Uses your mobile data for a moment. No SMS code needed." | sign in; "Signing in on a computer? Scan its QR code" |
+| checking | spinner in the button, "Checking your mobile line…" (1-3 s, at most 15 s) | all disabled |
+| signed in | next screen | — |
+| fallback | why, in plain words | "Send me a one-time code" |
 
-### Step 0: configure once
-
-```java
-// backend (Java 25): sdk/bank-backend
-NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
-        "https://sas.example.et/authorize", "https://sas.example.et/token",
-        "https://sas.example.et/bc-authorize", "https://sas.example.et/camara",
-        "bank-a", "https://bank.example.et/cb",            // client_id and registered redirect_uri
-        "dpv:FraudPreventionAndDetection", Jose.fromPrivateJwk(vault.read("nv-client-key")),
-        null,                                               // DPoP key, or null for Bearer
-        Duration.ofSeconds(5)));
-```
+`LoginView.swift` (screen + its model; the model calls `LoginFlow`, step 2):
 
 ```swift
-// app (iOS 14+): no entitlement or permission is needed for the cellular path
-var configuration = NumberVerification.Configuration()
-configuration.requirement = .cellular                       // or .cellular4GPlus
-configuration.expectedIssuer = "https://sas.example.et"     // the gateway's discovery "issuer"
-let nv = NumberVerification(configuration: configuration)
-```
+import SwiftUI
+import UESDK
 
-### v1: Number Verification (network-based, silent)
+@MainActor
+final class LoginModel: ObservableObject {
+    enum Phase { case idle, checking, signedIn, fallback }
 
-```swift
-// 1. backend: var started = nv.start(userSessionId, null);   → started.authorizeUrl() to the app
-// 2. app: an NWConnection pinned to .cellular carries every hop, even when Wi-Fi is up
-do {
-    let result = try await nv.authorize(authorizeURLFromBackend)
-    try await backend.send(code: result.code, state: result.state)   // at once; never log it
-} catch {
-    fallBack(from: error)                                   // see "When it fails" below
+    @Published var phone = "+2519"
+    @Published var phase = Phase.idle
+    @Published var message = ""
+
+    let flow: LoginFlow
+    init(flow: LoginFlow) { self.flow = flow }
+
+    var validPhone: Bool { phone.range(of: #"^\+[1-9][0-9]{7,14}$"#, options: .regularExpression) != nil }
+
+    func signIn() {
+        phase = .checking
+        message = "Checking your mobile line…"
+        Task {
+            switch await flow.signIn(phone: phone) {
+            case .answer(let a) where a.loginSuccess:                     // 4. the bank said true
+                Keychain.save(a.session ?? "", account: "bank_session")
+                phase = .signedIn
+            case .answer(let a):                                          // 4. the bank said false
+                fallBack(a.reason == "SIM_SWAPPED"
+                         ? "Your SIM card changed recently. Confirm with a one-time code."
+                         : "We could not confirm your mobile line.")
+            case .deviceFailed(let code):                                 // 5. the SDK could not prove the line
+                fallBack(code == "cellular_unavailable"
+                         ? "Turn on mobile data, or sign in with a code instead."
+                         : "We could not confirm your mobile line.")
+            case .unavailable:
+                fallBack("Silent sign-in is unavailable right now.")
+            }
+        }
+    }
+
+    private func fallBack(_ why: String) { phase = .fallback; message = why }
 }
-// 3. backend: var done = nv.complete(code, state);          // state is taken once
-//             boolean ok = nv.verify(done.token(), claimedE164);   // or verifyHashed(...)
+
+struct LoginView: View {
+    @StateObject var model: LoginModel
+    @State private var scanning = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                TextField("+251911111111", text: $model.phone)
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(model.phase == .checking)
+
+                Button(action: model.signIn) {                            // the silent sign-in button
+                    HStack {
+                        if model.phase == .checking { ProgressView().tint(.white) }
+                        else { Image(systemName: "simcard") }
+                        Text(model.phase == .checking ? "Checking…" : "Sign in with my mobile number")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.03, green: 0.54, blue: 0.19))           // #078930
+                .disabled(model.phase == .checking || !model.validPhone)
+
+                Text("Uses your mobile data for a moment. No SMS code needed.")
+                    .font(.footnote).foregroundStyle(.secondary)
+
+                if !model.message.isEmpty { Text(model.message).multilineTextAlignment(.center) }
+                if model.phase == .fallback {
+                    NavigationLink("Send me a one-time code") { Text("Your existing OTP screen") }
+                }
+                Spacer()
+                Button {                                                  // the phone confirms a computer sign-in
+                    scanning = true
+                } label: {
+                    Label("Signing in on a computer? Scan its QR code", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(model.phase == .checking)
+            }
+            .padding(24)
+            .navigationTitle("Sign in")
+            .navigationDestination(isPresented: .constant(model.phase == .signedIn)) { Text("Welcome") }
+            .sheet(isPresented: $scanning) { QRScanAndConfirmView(flow: model.flow) }
+        }
+    }
+}
+
+/// Minimal Keychain write for the bank session (kSecClassGenericPassword).
+enum Keychain {
+    static func save(_ value: String, account: String) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                   kSecAttrAccount as String: account]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = Data(value.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
 ```
 
-Cancelling the `Task` stops the call: no further hop is sent. The package has been built and tested
-on Linux only, where the `NWConnection` path is compiled out. **Build and test it with Apple's SDK on
-an iPhone before shipping.**
+The QR confirmation (used in step 5) asks before anything is sent. `QRScanAndConfirmView.swift`:
 
-### v1: SIM Swap
+```swift
+import SwiftUI
+import VisionKit
+import UESDK
 
-SIM Swap is a question the backend asks about a number it already knows, usually the number it
-just verified, so the phone does nothing:
+/// Scan the computer's QR code, show where the sign-in started, ask, then claim.
+struct QRScanAndConfirmView: View {
+    let flow: LoginFlow
+    @Environment(\.dismiss) private var dismiss
+    @State private var started: QrSessionClient.Initiation?
+    @State private var code = ""
+    @State private var busy = false
+    @State private var result: String?
 
-```java
-AccessToken t = nv.clientCredentials(NumberVerificationBackend.SCOPE_SIM_SWAP_CHECK);  // 2-legged
-boolean swapped = nv.simSwapCheck(t, verifiedE164, 240);    // changed within the last 240 h?
-// or: SimSwapDate d = nv.simSwapRetrieveDate(
-//         nv.clientCredentials(NumberVerificationBackend.SCOPE_SIM_SWAP_RETRIEVE_DATE), verifiedE164);
-//     d.latestSimChange() may be null: no change known within d.monitoredPeriod() days
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let result {
+                    Text(result).multilineTextAlignment(.center).padding()
+                } else if let started {
+                    confirm(started)
+                } else {
+                    QRScanner { scanned in
+                        Task {
+                            do { started = try await flow.initiation(scanned: scanned) }
+                            catch { result = "This code has expired. Refresh it on your computer." }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Sign in on a computer")
+            .toolbar { Button("Close") { dismiss() } }
+        }
+    }
+
+    private func confirm(_ s: QrSessionClient.Initiation) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Someone is signing in to your bank account"
+                 + (s.initiatorDevice.map { " on \($0)" } ?? "")
+                 + (s.initiatorLocation.map { " near \($0)" } ?? "")
+                 + " at \(s.createdAt).").font(.headline)
+            Text("Only continue if this is you, on a computer in front of you.")
+            if s.bindingCodeRequired {
+                TextField("Two-digit code shown on the computer", text: $code)
+                    .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
+            }
+            Button(busy ? "Confirming…" : "Yes, it is me") {
+                busy = true
+                Task {
+                    let r = await flow.confirm(s, bindingCode: s.bindingCodeRequired ? code : nil)
+                    result = r.approved
+                        ? "Done. Go back to your computer: you are signed in there."
+                        : "Not confirmed (\(r.reason ?? "unknown")). Start again on your computer."
+                    busy = false
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(busy || (s.bindingCodeRequired && code.range(of: #"^[0-9]{2}$"#, options: .regularExpression) == nil))
+            Button("No, it was not me", role: .cancel) { dismiss() }
+        }
+        .padding(24)
+    }
+}
+
+/// VisionKit's live scanner (iOS 16+), QR codes only; hands the first silentauth:// payload back.
+struct QRScanner: UIViewControllerRepresentable {
+    let onScan: (String) -> Void
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let vc = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
+        vc.delegate = context.coordinator
+        try? vc.startScanning()
+        return vc
+    }
+
+    func updateUIViewController(_ vc: DataScannerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan) }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onScan: (String) -> Void
+        private var done = false
+        init(onScan: @escaping (String) -> Void) { self.onScan = onScan }
+
+        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem],
+                         allItems: [RecognizedItem]) {
+            for case .barcode(let b) in items {
+                if !done, let text = b.payloadStringValue, text.hasPrefix(QrSessionClient.payloadScheme) {
+                    done = true
+                    scanner.stopScanning()
+                    onScan(text)
+                }
+            }
+        }
+    }
+}
 ```
 
-A token is good for **one** CAMARA call, so take a new one per call. To bind SIM Swap to the
-line itself instead (3-legged), run the v1 device step with
-`nv.start(session, null, NumberVerificationBackend.SCOPE_SIM_SWAP_CHECK)` and call
-`simSwapCheck(token, maxAge)` without a number.
+`BankApp.swift` holds the configuration values:
 
-### v2: Number Verification (SIM-based, for Wi-Fi)
+```swift
+import SwiftUI
 
-**An iOS app cannot get a SIM-based token by itself.** CoreTelephony has no call that runs EAP-AKA
-or returns a TS.43 token. What exists is an operator deliverable: an operator app with Apple
-carrier entitlements (iOS 18.6+, App Clip, deep link back), which is not silent. See
-[SIM-based verification on iOS](#sim-based-verification-on-ios-what-an-app-can-and-cannot-do).
-When the operator hands your app a TS.43 temporary token, send it to your backend, never into a URL:
-
-```java
-// backend, with the bare TS.43 temporary token (single use)
-AccessToken t = nv.jwtBearer("operatortoken:" + temporaryToken, NumberVerificationBackend.SCOPE_VERIFY);
-// or CIBA: nv.ciba("operatortoken:" + temporaryToken, NumberVerificationBackend.SCOPE_VERIFY)
-boolean ok = nv.verify(t, claimedE164);
+@main
+struct BankApp: App {
+    var body: some Scene {
+        WindowGroup {
+            LoginView(model: LoginModel(flow: LoginFlow(
+                bank: BankAPI(baseURL: URL(string: "https://api.bank.example.et")!),
+                sasBaseURL: "https://sas.example.et",        // the operator's Restlink gateway
+                sasIssuer: "https://sas.example.et",         // its discovery "issuer"
+                appTenantKey: "replace-with-the-app-tenant-key")))
+        }
+    }
+}
 ```
 
-`Configuration.operatorTokens` (the SDK putting `login_hint=operatortoken:` into the URL) is
-**deprecated**, and the production gateway refuses it: the SDK reports
-`AuthorizationError.operatorTokenNotAccepted`. Present the token from the backend instead.
+### Step 2: connect the screen to the SDK
 
-### v2: SIM Swap
-
-There is nothing SIM-based to add. After a v2 verification, the backend runs the
-[v1 SIM Swap](#v1-sim-swap) call with the verified number. The temporary token is single use and
-has already been spent on `/verify`.
-
-### When it fails (every thrown error means "fall back")
-
-| What you get | Meaning | Next step |
+| Product | SDK call | Where |
 |---|---|---|
-| `CellularBearer.Unavailable` | no usable cellular path (data off, no SIM, Wi-Fi only, generation too old) | v2 if available, else OTP / passkey |
-| `AuthorizationError` `access_denied` / `login_required` | the operator did not recognise the line (iCloud Private Relay, VPN, other SIM) | v2 or OTP. Do not retry the same way |
-| `AuthorizationError` `invalid_state` / `invalid_issuer` / `invalid_response` | the redirect is not this request's answer | OTP; report it, it may be an attack |
-| `operator_token_not_accepted` | the deprecated device-token path is closed | present the token from the backend |
-| `TransportError` / timeout | network trouble within the 15 s budget | OTP |
-| backend `verify` = `false` | the line is not the claimed number | OTP. Not proof of fraud on its own |
-| backend `simSwapCheck` = `true` | the SIM changed recently | step-up or refuse high-value actions |
+| Number Verification (network-based, v1) | `NumberVerification(configuration:).authorize(_:)` → `code`, `state` | `LoginFlow.signIn` |
+| SIM Swap | **none on the phone**: the bank backend asks with a 2-legged token and the verified number | backend `simSwapCheck` |
+| Confirm a computer sign-in (QR) | `QrSessionClient.parsePayload`, `initiation(sasBaseUrl:sessionId:apiKey:)`, `claim(…bindingCode:)` | `LoginFlow.initiation`, `LoginFlow.confirm` |
+| SIM-based (v2, Wi-Fi) | an iOS app cannot obtain the token itself; see [SIM-based verification on iOS](#sim-based-verification-on-ios-what-an-app-can-and-cannot-do) | — |
 
-### Desktop login by QR (phone confirms)
+`authorize` sends every hop over an `NWConnection` with `requiredInterfaceType = .cellular`, even
+when Wi-Fi is up, and stops at the bank's `redirect_uri` without loading it. `expectedIssuer` makes
+it check the `iss` of the redirect (RFC 9207). Errors are short codes (`AuthorizationError.error`),
+never the URL, the code or a number. `LoginFlow.swift`:
 
-The desktop shows a QR code and a two-digit binding code. The phone first reads where the sign-in
-started (`QrSessionClient.initiation(sasBaseUrl:sessionId:apiKey:)`) and asks the user "was this you?". It then claims with the
-code the user typed. See [Desktop → phone QR hand-off](#desktop--phone-qr-hand-off-camara-nv-v2)
-below. In production the binding code is mandatory. Without the bank app installed, an App Clip
-can do the claim ([App Clip](#app-clip-no-bank-app-installed)).
+```swift
+import Foundation
+import UESDK
+
+/// The login, without any UI: what the button and the QR screen call.
+struct LoginFlow {
+    let bank: BankAPI
+    let sasBaseURL: String          // the operator's Restlink gateway, e.g. https://sas.example.et
+    let sasIssuer: String           // the gateway's discovery "issuer"
+    let appTenantKey: String?       // the app's own tenant key (QR operations only)
+
+    /// Silent login: bank start → SDK over cellular → bank complete. Returns the bank's answer.
+    func signIn(phone: String) async -> LoginAnswerOrError {
+        let start: LoginStart
+        do {
+            start = try await bank.start(phone: phone)                     // 1. PKCE, state at the bank
+        } catch {
+            return .unavailable
+        }
+        var configuration = NumberVerification.Configuration()
+        configuration.requirement = .cellular                              // .cellular4GPlus to refuse 2G/3G
+        configuration.expectedIssuer = sasIssuer                           // RFC 9207 check
+        do {
+            let r = try await NumberVerification(configuration: configuration)
+                .authorize(start.authorizeUrl)                             // 2. over the cellular interface
+            let answer = try await bank.complete(loginId: start.loginId,   // 3. verify + SIM swap at the bank
+                                                 code: r.code, state: r.state)
+            return .answer(answer)                                         // 4. loginSuccess true / false
+        } catch {
+            let code = Self.code(of: error)
+            _ = try? await bank.failed(loginId: start.loginId, error: code) // the login id is spent
+            return .deviceFailed(code)
+        }
+    }
+
+    /// QR: read where the computer sign-in started (show it before anything is sent).
+    func initiation(scanned: String) async throws -> QrSessionClient.Initiation {
+        let id = try QrSessionClient.parsePayload(scanned)
+        return try await QrSessionClient().initiation(sasBaseUrl: sasBaseURL, sessionId: id,
+                                                      apiKey: appTenantKey)
+    }
+
+    /// QR: claim the computer sign-in over cellular with the two digits the user typed.
+    func confirm(_ started: QrSessionClient.Initiation, bindingCode: String?) async -> (approved: Bool, reason: String?) {
+        do {
+            let c = try await QrSessionClient().claim(sasBaseUrl: sasBaseURL, sessionId: started.sessionId,
+                                                      bearer: CellularBearer(), requirement: .cellular,
+                                                      apiKey: appTenantKey, bindingCode: bindingCode)
+            return (c.approved, c.fallbackReason)
+        } catch {
+            return (false, Self.code(of: error))
+        }
+    }
+
+    /// The SDK's error as a short code (never a URL, a code or a number).
+    static func code(of error: Error) -> String {
+        switch error {
+        case is CellularBearer.Unavailable: return "cellular_unavailable"
+        case let e as AuthorizationError: return e.error         // access_denied, invalid_state, …
+        case is QrSessionClient.NoSuchSession: return "no_such_session"
+        default: return "network_error"
+        }
+    }
+}
+
+enum LoginAnswerOrError {
+    case answer(LoginAnswer)          // the bank decided: look at loginSuccess
+    case deviceFailed(String)         // the SDK could not prove the line: OTP
+    case unavailable                  // the bank backend could not be reached: OTP
+}
+```
+
+### Step 3: connect to the bank backend, and where the result comes from
+
+The "callback" is the redirect to the bank's registered `redirect_uri`, which the SDK catches. Its
+`code` and `state` are what `authorize` returns. The app sends them to its backend at once:
+
+1. `POST /api/login/start {"phone":"+2519…"}` → `{loginId, authorizeUrl, state}` (the app ignores
+   `state`: the SDK checks it).
+2. `authorize(authorizeUrl)` → `code`, `state`.
+3. `POST /api/login/complete {loginId, code, state}`. The backend runs `nv.complete(code, state)`,
+   then `nv.verify(token, phone)` (Number Verification, **true** when the line is the number typed),
+   then `nv.clientCredentials(SCOPE_SIM_SWAP_CHECK)` + `nv.simSwapCheck(t, phone, 240)` (SIM Swap,
+   **true** when the SIM changed in the last 240 hours). It answers
+   `loginSuccess = verified && !swapped`.
+
+The decision table and the whole backend are in the
+[reference login backend](../bank-backend/README.md#how-the-bank-decides-true-or-false).
+`BankAPI.swift` is the app's whole contract with it:
+
+```swift
+import Foundation
+
+/// The bank backend's answer: `loginSuccess` is the only thing the app acts on.
+struct LoginAnswer: Decodable {
+    let loginSuccess: Bool      // true only when the bank issued a session
+    let session: String?        // the bank's own session token (store it in the Keychain)
+    let reason: String?         // NUMBER_NOT_VERIFIED, SIM_SWAPPED, access_denied, …
+    let next: String?           // what to offer instead: "OTP"
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Anything but a JSON true is false.
+        loginSuccess = (try? c.decode(Bool.self, forKey: .loginSuccess)) ?? false
+        session = try? c.decode(String.self, forKey: .session)
+        reason = try? c.decode(String.self, forKey: .reason)
+        next = try? c.decode(String.self, forKey: .next)
+    }
+
+    private enum CodingKeys: String, CodingKey { case loginSuccess, session, reason, next }
+}
+
+struct LoginStart: Decodable {
+    let loginId: String
+    let authorizeUrl: String
+}
+
+/// The app's calls to ITS OWN bank backend. The app never calls the operator's CAMARA APIs.
+struct BankAPI {
+    let baseURL: URL                                  // e.g. https://api.bank.example.et
+
+    /// POST /api/login/start → {loginId, authorizeUrl}
+    func start(phone: String) async throws -> LoginStart {
+        try await post("/api/login/start", ["phone": phone])
+    }
+
+    /// POST /api/login/complete → {loginSuccess, session?, reason?, next?}
+    func complete(loginId: String, code: String, state: String) async throws -> LoginAnswer {
+        try await post("/api/login/complete", ["loginId": loginId, "code": code, "state": state])
+    }
+
+    /// POST /api/login/failed → {loginSuccess:false, reason, next}
+    func failed(loginId: String, error: String) async throws -> LoginAnswer {
+        try await post("/api/login/failed", ["loginId": loginId, "error": error])
+    }
+
+    private func post<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+```
+
+### Step 4: the bank answers true or false, the app acts on it
+
+| Backend answer | App does |
+|---|---|
+| `{"loginSuccess":true,"session":"…"}` | store the session in the Keychain, show the signed-in screen |
+| `{"loginSuccess":false,"reason":"SIM_SWAPPED","next":"OTP"}` | "Your SIM card changed recently…" + OTP |
+| `{"loginSuccess":false,"reason":"NUMBER_NOT_VERIFIED","next":"OTP"}` | "We could not confirm your mobile line." + OTP |
+| HTTP error / timeout | treat as false |
+
+That is the `switch` in `LoginModel.signIn()`. Only `loginSuccess == true` with a session signs the
+user in; `LoginAnswer` decodes anything else as false.
+
+### Step 5: when it fails, and the QR sign-in of a computer
+
+**On the phone, a failure goes to OTP.** `LoginFlow` reports the SDK's code to the backend
+(`/api/login/failed`) and the screen offers the OTP button:
+
+| Code | Meaning | Text for the user |
+|---|---|---|
+| `cellular_unavailable` | mobile data off, no SIM, airplane mode | "Turn on mobile data, or sign in with a code instead." |
+| `access_denied`, `login_required` | the operator did not recognise the line (iCloud Private Relay, VPN, other SIM) | "We could not confirm your mobile line." |
+| `invalid_state`, `invalid_issuer`, `invalid_response` | the redirect was not this login's answer | same; log it |
+| `network_error` | timeout within the 15 s budget | same |
+
+A phone cannot scan its own screen, so QR is how a **computer** signs in. The bank's web page shows
+a QR code and two digits ([Web guide](../ue-web/README.md#build-a-bank-login-app-step-by-step)), and
+the user confirms on this app:
+
+1. `QRScanner` reads `silentauth://qr-session/<id>`.
+2. `LoginFlow.initiation` → `QrSessionClient.initiation`: "Someone is signing in … on Chrome on
+   Windows near Addis Ababa at … — is it you?". **"No" sends nothing.**
+3. The user types the two digits shown on the computer; `LoginFlow.confirm` →
+   `QrSessionClient.claim(…, bindingCode:)` over the cellular interface. The operator checks that this
+   phone's line is the number the computer asked for.
+4. `approved` drives the phone's own message only. **The computer is signed in only by the bank
+   backend's poll** (`/api/login/qr/status` → `loginSuccess` true), never by anything the phone says.
+5. A wrong or missing code burns the session (`BINDING_CODE_MISMATCH`): start again on the computer.
+
+The QR calls carry the app's tenant key (`appTenantKey`). Give the mobile app its own tenant entry,
+so that it can be rotated without touching the bank's server key.
+
+### Step 6: test it
+
+1. Lab: run the reference backend against the packaged Restlink servers (`docs/BUILD.md`).
+2. On an iPhone with the operator's SIM: Wi-Fi on and mobile data on → silent login succeeds. Mobile
+   data off → OTP. Another number → OTP. iCloud Private Relay or a VPN on → OTP (by design).
+3. QR: the bank's web login on a computer, scan, type the two digits, "Yes" → the computer is signed
+   in. Wrong code → refused. "No" → nothing is sent.
+4. Production values: the real gateway URL and issuer, the app tenant key, `expectedIssuer` set,
+   `allowInsecureHTTPForLab` off.
 
 ## CAMARA Number Verification v2 (reference)
 

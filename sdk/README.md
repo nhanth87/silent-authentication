@@ -21,9 +21,9 @@ also serves a device that runs a plain JVM.
 
 Each device SDK's README opens with a step-by-step usage guide for Number Verification and
 SIM Swap, network-based (v1) and SIM-based (v2):
-[Android](ue-android/README.md#usage-guide-number-verification-and-sim-swap-network-based-v1-and-sim-based-v2) ·
-[iOS](ue-ios/README.md#usage-guide-number-verification-and-sim-swap-network-based-v1-and-sim-based-v2) ·
-[Web](ue-web/README.md#usage-guide-number-verification-and-sim-swap-network-based-v1-and-sim-based-v2) ·
+[Android](ue-android/README.md#build-a-bank-login-app-step-by-step) ·
+[iOS](ue-ios/README.md#build-a-bank-login-app-step-by-step) ·
+[Web](ue-web/README.md#build-a-bank-login-app-step-by-step) ·
 backend calls: [bank-backend](bank-backend/README.md).
 
 | | Number Verification v2 | SIM Swap v2 |

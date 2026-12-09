@@ -20,148 +20,322 @@ local HTTP servers.
 | `@restlink/ue-sdk-web/hand-off` | QR on a desktop, link on a phone, App Clip banner tag |
 | `@restlink/ue-sdk-web` | session-tuple poster (pre-v2) and the bearer label |
 
-## Usage guide: Number Verification and SIM Swap, network-based (v1) and SIM-based (v2)
+## Build a bank login app, step by step
 
-Two parties take part in every flow. This package runs in the browser (and its `./server` entry on the bank's server). The bank's server runs
-[`../bank-backend`](../bank-backend/README.md) and makes every CAMARA call. The verdict is the
-answer the **backend** gets from the operator. The app never sees a phone number, an IMSI, a token
-or a verdict it could be fooled into trusting.
+This guide builds the login page of a bank web site with this package. On a **phone browser** it
+tries the silent login (Number Verification, then SIM Swap at the bank). On a **computer**, which has
+no SIM, it uses the QR sign-in: the bank's mobile app on the user's phone confirms. Plain HTML and
+ES modules, no framework. The scripts were syntax-checked and their imports checked against this
+package. They have not run in a browser yet (see the audit). The backend calls were run end to end
+against the packaged Restlink servers.
 
-| | Number Verification v2 (`/verify`, `/device-phone-number`) | SIM Swap v2 (`/check`, `/retrieve-date`) |
+```
+ phone browser:  login page ─► bank /api/login/start ─► navigate to /authorize (prompt=none)
+                  operator sees its own mobile address ─► 302 to the bank's redirect_uri
+                  callback page ─► bank /api/login/complete ─► /verify + /sim-swap ─► loginSuccess
+ computer:       login page ─► bank /api/login/qr/start ─► QR + two digits on screen
+                  phone app scans, user confirms + types the digits, claims over mobile data
+                  login page polls bank /api/login/qr/status ─► loginSuccess
+```
+
+A page **cannot** pin its traffic to the radio and cannot see the route it took. The silent login
+works only when the browser really uses mobile data. On Wi-Fi the operator answers `access_denied`
+and the page falls back. That is why a computer always uses QR.
+
+### Step 0: what you need
+
+| | |
+|---|---|
+| Bank backend | the five endpoints of the [reference login backend](../bank-backend/README.md#reference-login-backend-used-by-the-android-ios-and-web-guides), on the same site as the pages (or with CORS for them) |
+| Gateway values | the operator's Restlink `issuer`; the registered `redirect_uri` is the callback page, e.g. `https://bank.example.et/cb` |
+| Package | `@restlink/ue-sdk-web` 0.4.0 (ES2020, no dependencies), served to the page by your bundler |
+| QR renderer | any library that draws a string as a QR code (the example uses `qrcode`) |
+| Phone app | the bank's Android or iOS app with the QR confirmation ([Android](../ue-android/README.md#step-5-when-it-fails-and-the-qr-sign-in-of-a-computer), [iOS](../ue-ios/README.md#step-5-when-it-fails-and-the-qr-sign-in-of-a-computer)) |
+
+### Step 1: design the login page
+
+One number field, the **primary button** for the silent login, a secondary button for the QR
+sign-in, and a QR panel that shows the code and the two digits big enough to read from a phone.
+`login.html`:
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — Bank</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 420px; margin: 48px auto; padding: 0 24px; }
+    input { width: 100%; padding: 14px; font-size: 18px; box-sizing: border-box; }
+    .primary { width: 100%; min-height: 52px; margin-top: 16px; border: 0; border-radius: 8px;
+               background: #078930; color: #fff; font-size: 17px; cursor: pointer; }
+    .primary:disabled { opacity: .5; cursor: default; }
+    .hint { font-size: 13px; color: #555; text-align: center; }
+    .secondary { width: 100%; min-height: 44px; margin-top: 12px; }
+    #qr { text-align: center; margin-top: 24px; }
+    #binding { font-size: 44px; letter-spacing: 12px; font-weight: 700; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <h1>Sign in</h1>
+  <label for="phone">Mobile number</label>
+  <input id="phone" type="tel" autocomplete="tel" placeholder="+251911111111" value="+2519">
+
+  <button id="silent" class="primary">Sign in with my mobile number</button>
+  <p class="hint">On a phone: uses your mobile data for a moment. No SMS code needed.</p>
+  <button id="qr-button" class="secondary">On a computer? Sign in with your phone (QR)</button>
+
+  <p id="message" role="status"></p>
+  <button id="otp" class="secondary" hidden>Send me a one-time code</button>
+
+  <section id="qr" hidden>
+    <canvas id="qr-canvas" width="240" height="240" aria-label="QR code"></canvas>
+    <p>Open the bank app on your phone, tap <b>Scan its QR code</b>, and type this code:</p>
+    <p id="binding"></p>
+    <p class="hint" id="qr-expiry"></p>
+  </section>
+
+  <script type="module" src="login.js"></script>
+</body>
+</html>
+```
+
+### Step 2: connect the page to the SDK
+
+| Product | SDK call | Where |
 |---|---|---|
-| **v1 network-based**: the operator recognises the line from the mobile-data connection | page: `startAuthorization()` (a navigation; works only when the browser is on mobile data) + `parseAuthorizationCallback()`; backend: `start` → `complete` → `verify` | backend only: `clientCredentials` → `simSwapCheck(token, number, maxAge)` |
-| **v2 SIM-based**: the SIM proves the line (GSMA TS.43), works on Wi-Fi | page: `requestSimCredential()` (W3C Digital Credentials API, OS sheet) → SD-JWT to the backend → Aggregator; backend: `ciba` / `jwtBearer` with `operatortoken:` (or the Aggregator) → `verify` | same as v1: SIM Swap needs no device step |
+| Number Verification (network-based, v1) | `startAuthorization(authorizeUrl)` (navigates this window, silently) | `login.js` |
+| | `parseAuthorizationCallback(url, state, {expectedIssuer, redirectUri})`, `clearCallbackFromHistory()` | `callback.js` |
+| SIM Swap | **none in the page**: the bank backend asks with a 2-legged token | backend `simSwapCheck` |
+| Computer sign-in (QR) | none in the page: the bank backend opens the session, the phone app claims it | `/api/login/qr/*` |
+| SIM-based (v2) | Digital Credentials API (`requestSimCredential`), OS sheet, SD-JWT to the backend | [SIM-based through the Digital Credentials API](#sim-based-through-the-digital-credentials-api-digital-credential) |
 
-### Step 0: configure once
-
-```java
-// backend (Java 25): sdk/bank-backend
-NumberVerificationBackend nv = new NumberVerificationBackend(new NumberVerificationBackend.Config(
-        "https://sas.example.et/authorize", "https://sas.example.et/token",
-        "https://sas.example.et/bc-authorize", "https://sas.example.et/camara",
-        "bank-a", "https://bank.example.et/cb",            // client_id and registered redirect_uri
-        "dpv:FraudPreventionAndDetection", Jose.fromPrivateJwk(vault.read("nv-client-key")),
-        null,                                               // DPoP key, or null for Bearer
-        Duration.ofSeconds(5)));
-```
+`startAuthorization` checks the URL the backend built (https, PKCE S256, `prompt=none`, `state`) and
+refuses to leave when the browser says it is on Wi-Fi or ethernet (`CellularUnavailableError`).
+`login.js`:
 
 ```js
-// page: nothing to configure; the backend sends the authorization URL and its state
-import { startAuthorization, parseAuthorizationCallback, clearCallbackFromHistory }
-  from '@restlink/ue-sdk-web/number-verification';
-```
+import { startAuthorization } from '@restlink/ue-sdk-web/number-verification';
+import { CellularUnavailableError } from '@restlink/ue-sdk-web';
+import QRCode from 'qrcode';   // any QR renderer; this one draws on a canvas
 
-### v1: Number Verification (network-based, silent)
+const BANK = 'https://api.bank.example.et';   // the bank backend (same site, or CORS-enabled)
+const $ = (id) => document.getElementById(id);
+const phone = () => $('phone').value.trim();
+const validPhone = () => /^\+[1-9][0-9]{7,14}$/.test(phone());
 
-```js
-// 1. backend: var started = nv.start(userSessionId, null);  → authorizeUrl + state to the page
-// 2. login page: navigates this window, silently (prompt=none)
-try {
-  startAuthorization(authorizeUrlFromBackend, { bearerPolicy: 'require-cellular' });
-} catch (e) {
-  fallBack(e);            // CellularUnavailableError: the browser reports Wi-Fi/ethernet
-}
-// 3. redirect_uri page
-try {
-  const { code } = parseAuthorizationCallback(location.href, stateFromBackend, {
-    expectedIssuer: 'https://sas.example.et',             // the gateway's discovery "issuer"
-    redirectUri: 'https://bank.example.et/cb',
+async function post(path, body) {
+  const r = await fetch(BANK + path, {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  clearCallbackFromHistory();                             // code leaves the address bar and history
-  await sendToBackend(code);
-} catch (e) {
-  clearCallbackFromHistory();
-  fallBack(e);            // AuthorizationError: e.error is a code (access_denied, invalid_state, …)
+  if (!r.ok) throw new Error(`bank backend answered ${r.status}`);
+  return r.json();
 }
-// 4. backend: var done = nv.complete(code, state); boolean ok = nv.verify(done.token(), claimedE164);
+
+function say(text, { otp = false } = {}) {
+  $('message').textContent = text;          // textContent: never HTML
+  $('otp').hidden = !otp;
+}
+
+// Step 2: the button → bank start → SDK navigation (silent, prompt=none).
+$('silent').addEventListener('click', async () => {
+  if (!validPhone()) return say('Enter your number as +251…');
+  $('silent').disabled = true;
+  say('Checking your mobile line…');
+  try {
+    const { loginId, authorizeUrl, state } = await post('/api/login/start', { phone: phone() });
+    // The callback page needs both to finish the login; nothing else is kept.
+    sessionStorage.setItem('login', JSON.stringify({ loginId, state }));
+    startAuthorization(authorizeUrl);       // leaves this page; the answer comes to callback.html
+  } catch (e) {
+    $('silent').disabled = false;
+    if (e instanceof CellularUnavailableError) {
+      say('This browser is not on mobile data. Sign in with your phone (QR) or with a code.', { otp: true });
+    } else {
+      say('Silent sign-in is unavailable right now.', { otp: true });
+    }
+  }
+});
+
+// Step 5: a computer has no SIM. The bank opens a QR session; the phone app confirms it.
+$('qr-button').addEventListener('click', () => qrLogin());
+
+async function qrLogin() {
+  if (!validPhone()) return say('Enter your number as +251…');
+  say('');
+  try {
+    const { qrId, qrPayload, bindingCode, expiresInSeconds } =
+        await post('/api/login/qr/start', { phone: phone() });
+    await QRCode.toCanvas($('qr-canvas'), qrPayload, { width: 240 });   // only the opaque id is inside
+    $('binding').textContent = bindingCode;                             // shown, never inside the QR
+    $('qr').hidden = false;
+    const deadline = performance.now() + expiresInSeconds * 1000;
+    while (performance.now() < deadline) {
+      $('qr-expiry').textContent = `Expires in ${Math.ceil((deadline - performance.now()) / 1000)} s`;
+      const a = await post('/api/login/qr/status', { qrId });
+      if (!a.pending) return finish(a);                                 // Step 4: true or false
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    finish({ loginSuccess: false, reason: 'QR_EXPIRED', next: 'OTP' });
+  } catch {
+    say('QR sign-in is unavailable right now.', { otp: true });
+  }
+}
+
+// Step 4: the bank's answer. Only loginSuccess === true signs the user in.
+export function finish(a) {
+  $('qr').hidden = true;
+  if (a.loginSuccess === true) {
+    location.replace('/home');              // the bank set its session cookie on the answer
+    return;
+  }
+  say(a.reason === 'SIM_SWAPPED'
+      ? 'Your SIM card changed recently. Confirm with a one-time code.'
+      : 'We could not confirm your mobile number.', { otp: true });
+}
+
+if (new URLSearchParams(location.search).get('qr') === '1') qrLogin();   // from callback.html
 ```
 
-A page **cannot pin its traffic to the radio**. The silent login works only when the browser's
-route is mobile data, so the operator recognises its own address. On Wi-Fi the operator answers
-`access_denied`, and you fall back. `bearerPolicy: 'require-cellular'` also refuses when the
-browser cannot tell the bearer (Safari, Firefox, every desktop). Without it, those browsers try
-and the operator decides. On a desktop, use the QR login below.
+### Step 3: the callback page and the bank backend
 
-### v1: SIM Swap
+The operator sends the browser back to the registered `redirect_uri` with `code`, `state` and `iss`.
+That page is `callback.html`. It checks the answer with the SDK, removes the code from the address
+bar and the history, and posts it to the bank. The bank runs `nv.complete(code, state)`, then
+`nv.verify(token, phone)` (Number Verification, **true** when the line is the number typed), then
+`nv.simSwapCheck(t, phone, 240)` (SIM Swap, **true** when the SIM changed in the last 240 hours), and
+answers `loginSuccess = verified && !swapped`
+([decision table](../bank-backend/README.md#how-the-bank-decides-true-or-false)).
 
-SIM Swap is a question the backend asks about a number it already knows, usually the number it
-just verified, so the phone does nothing:
-
-```java
-AccessToken t = nv.clientCredentials(NumberVerificationBackend.SCOPE_SIM_SWAP_CHECK);  // 2-legged
-boolean swapped = nv.simSwapCheck(t, verifiedE164, 240);    // changed within the last 240 h?
-// or: SimSwapDate d = nv.simSwapRetrieveDate(
-//         nv.clientCredentials(NumberVerificationBackend.SCOPE_SIM_SWAP_RETRIEVE_DATE), verifiedE164);
-//     d.latestSimChange() may be null: no change known within d.monitoredPeriod() days
+```html
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signing in…</title></head>
+<body>
+  <p id="message" role="status">Signing in…</p>
+  <p id="fallback" hidden>
+    <a href="/login?qr=1">Sign in with your phone (QR)</a> · <a href="/otp">Send me a one-time code</a>
+  </p>
+  <script type="module" src="callback.js"></script>
+</body>
+</html>
 ```
 
-A token is good for **one** CAMARA call, so take a new one per call. To bind SIM Swap to the
-line itself instead (3-legged), run the v1 device step with
-`nv.start(session, null, NumberVerificationBackend.SCOPE_SIM_SWAP_CHECK)` and call
-`simSwapCheck(token, maxAge)` without a number.
-
-### v2: Number Verification (SIM-based, for Wi-Fi)
-
-The browser route is the W3C **Digital Credentials API**. It needs a user gesture and shows an OS
-sheet, so it is SIM-based but **not silent**. The SD-JWT it returns is opaque: it goes to the
-backend, which gives it to the Aggregator, and the Aggregator presents the operator token to the
-operator.
+`callback.js`:
 
 ```js
-import { requestSimCredential } from '@restlink/ue-sdk-web/number-verification';
-import { digitalCredentialRequest, simCredentialToken } from '@restlink/ue-sdk-web/digital-credential';
+import {
+  parseAuthorizationCallback, clearCallbackFromHistory, AuthorizationError,
+} from '@restlink/ue-sdk-web/number-verification';
 
-const dc = digitalCredentialRequest(aggregatorAnswerFromBackend, { nonce });
-if (!dc.eligible) return fallBack(dc.fallbackOptions);     // the user saw nothing
-button.onclick = async () => {                              // must be a user gesture
+const BANK = 'https://api.bank.example.et';
+const $ = (id) => document.getElementById(id);
+
+async function post(path, body) {
+  const r = await fetch(BANK + path, {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(`bank backend answered ${r.status}`);
+  return r.json();
+}
+
+function fallBack(text) {
+  $('message').textContent = text;
+  $('fallback').hidden = false;
+}
+
+// Step 3: this page IS the redirect_uri. The operator sent the browser here with code + state.
+async function main() {
+  const saved = JSON.parse(sessionStorage.getItem('login') || 'null');
+  sessionStorage.removeItem('login');
+  if (!saved) return fallBack('This sign-in has expired.');
+  let code;
   try {
-    const credential = await requestSimCredential({ requests: dc.requests });
-    await sendToBackend(simCredentialToken(credential, dc.aggregatorId));   // never parse or log it
-  } catch (e) { fallBack(e); }
-};
+    ({ code } = parseAuthorizationCallback(location.href, saved.state, {
+      expectedIssuer: 'https://sas.example.et',           // the gateway's discovery "issuer"
+      redirectUri: 'https://bank.example.et/cb',          // the registered redirect_uri
+    }));
+  } catch (e) {
+    clearCallbackFromHistory();
+    const error = e instanceof AuthorizationError ? e.error : 'invalid_response';
+    await post('/api/login/failed', { loginId: saved.loginId, error }).catch(() => {});
+    return fallBack(error === 'access_denied'
+        ? 'We could not confirm your mobile line (are you on Wi-Fi?).'
+        : 'We could not confirm your mobile line.');
+  }
+  clearCallbackFromHistory();                              // the code leaves the address bar and history
+  try {
+    // The bank redeems the code, calls /verify and SIM Swap, and answers true or false.
+    const a = await post('/api/login/complete', { loginId: saved.loginId, code, state: saved.state });
+    if (a.loginSuccess === true) return location.replace('/home');   // Step 4: true
+    fallBack(a.reason === 'SIM_SWAPPED'                               // Step 4: false
+        ? 'Your SIM card changed recently. Confirm with a one-time code.'
+        : 'We could not confirm your mobile number.');
+  } catch {
+    fallBack('Silent sign-in is unavailable right now.');
+  }
+}
+
+main();
 ```
 
-Limits: Chrome 141+ and Safari 26+ only (not Firefox, not in-app web views). The page has never
-been run against a real browser. The CAMARA guide (`dc_api`) and the W3C draft (`dc_api.jwt`)
-disagree on the response mode; see
-[SIM-based through the Digital Credentials API](#sim-based-through-the-digital-credentials-api-digital-credential).
-When the operator hands a bare TS.43 temporary token to your backend instead, the backend presents
-it itself:
+### Step 4: the bank answers true or false, the page acts on it
 
-```java
-AccessToken t = nv.jwtBearer("operatortoken:" + temporaryToken, NumberVerificationBackend.SCOPE_VERIFY);
-boolean ok = nv.verify(t, claimedE164);
-```
+| Backend answer | Page does |
+|---|---|
+| `{"loginSuccess":true,…}` | go to `/home` |
+| `{"loginSuccess":false,"reason":"SIM_SWAPPED","next":"OTP"}` | "Your SIM card changed recently…" + OTP |
+| `{"loginSuccess":false,…}` | "We could not confirm your mobile number." + QR / OTP |
+| HTTP error / timeout | treat as false |
 
-The `operatorToken` option of `startAuthorization` (the token in the URL) is **deprecated**, and
-the production gateway refuses it (`operator_token_not_accepted`).
+For a browser the bank should not hand the session to JavaScript. Set it as an `HttpOnly`, `Secure`,
+`SameSite=Lax` cookie on the `/api/login/complete` and `/api/login/qr/status` answers that carry
+`loginSuccess: true`, and leave `session` out of the JSON. The reference backend returns it in the
+JSON, which suits the mobile apps; change that one line for the web.
 
-### v2: SIM Swap
+### Step 5: when it fails: QR on a computer, OTP otherwise
 
-There is nothing SIM-based to add. After a v2 verification, the backend runs the
-[v1 SIM Swap](#v1-sim-swap) call with the verified number. The temporary token is single use and
-has already been spent on `/verify`.
+| Where it failed | What the user sees next |
+|---|---|
+| `CellularUnavailableError` before leaving the page (Wi-Fi / ethernet reported) | QR (on a computer) or OTP |
+| callback with `access_denied` (the operator did not see its own address) | links to QR and OTP |
+| `invalid_state`, `invalid_issuer`, `invalid_response` | same; log it |
+| bank `loginSuccess: false` | OTP (and QR on a computer) |
 
-### When it fails
+**The QR sign-in, end to end:**
 
-| What you get | Meaning | Next step |
-|---|---|---|
-| `CellularUnavailableError` | the browser reports Wi-Fi/ethernet (or unknown, with `require-cellular`) | v2 if available, QR from a desktop, else OTP / passkey |
-| `AuthorizationError` `access_denied` / `login_required` | the operator did not recognise the line | v2 or OTP. Do not retry the same way |
-| `AuthorizationError` `invalid_state` / `invalid_issuer` / `invalid_response` | the callback is not this request's answer | OTP; report it |
-| `operator_token_not_accepted` | the deprecated token-in-URL path is closed | present the token from the backend |
-| `DigitalCredentialError`, `NotAllowedError`, `AbortError` | no SIM credential (declined, unsupported, not eligible) | OTP |
-| backend `verify` = `false` | the line is not the claimed number | OTP. Not proof of fraud on its own |
-| backend `simSwapCheck` = `true` | the SIM changed recently | step-up or refuse high-value actions |
+1. The page posts `/api/login/qr/start {phone}`. The bank gets a single-use NV token for that number
+   (CIBA `tel:` hint) and opens the hand-off. It describes the computer from the request's own
+   `User-Agent` ("Chrome on Windows"), which the phone will show; the page does not supply it.
+2. The page draws `qrPayload` (`silentauth://qr-session/<id>`, nothing else inside) and shows
+   `bindingCode` in large digits next to it. The code is never in the QR.
+3. On the phone, the bank app scans and shows "Someone is signing in on Chrome on Windows … is it
+   you?". The user types the two digits and confirms. The app claims over mobile data, and the
+   operator checks that the phone's line is the number.
+4. The page polls `/api/login/qr/status` every 2 s until `pending` is gone, or the code expires
+   (120 s). The bank turns the result into `loginSuccess` true or false, after its SIM Swap check.
+5. A wrong code, a "No" on the phone or an expired code ends in `loginSuccess: false`: show a new QR
+   or OTP.
 
-### Desktop login by QR (the browser opens, the phone confirms)
+A bank whose backend is in Node can open and poll the hand-off with `QrSessionClient` from
+`@restlink/ue-sdk-web/server` instead of the HTTP calls of the Java reference (see
+[Desktop half of the QR hand-off](#desktop-half-of-the-qr-hand-off-camara-nv-v2) below).
 
-A desktop has no SIM. The bank's **server** opens a QR session with `QrSessionClient` (import it
-from `@restlink/ue-sdk-web/server`), passes what it sees of the desktop (`initiator: { device,
-location }`), and shows the QR code plus the two-digit `bindingCode`. The phone app (Android or iOS
-SDK) asks the user "was this you?", and the user types the code. The server polls the verdict. See
-[Desktop half of the QR hand-off](#desktop-half-of-the-qr-hand-off-camara-nv-v2) below. In
-production the binding code is mandatory.
+### Step 6: test it
+
+1. Lab: run the reference backend against the packaged Restlink servers (`docs/BUILD.md`); serve the
+   two pages from the bank's origin.
+2. Phone browser (Chrome on Android, Safari on iPhone) on mobile data → signed in. On Wi-Fi →
+   `access_denied` → QR/OTP links.
+3. Computer: "Sign in with your phone (QR)" → scan with the bank app → type the digits → the page
+   moves to `/home` by itself. Wait 120 s instead → expired.
+4. Production values: the real `issuer` and `redirect_uri`, TLS everywhere (`allowInsecureHttp`
+   stays off), the session as an HttpOnly cookie.
 
 ## CAMARA Number Verification v2 (reference)
 
