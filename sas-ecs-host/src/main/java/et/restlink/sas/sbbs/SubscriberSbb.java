@@ -61,6 +61,13 @@ import et.restlink.sas.subscriber.dto.SubscriberVerificationResult;
 import et.restlink.sas.subscriber.dto.SubscriptionInfo;
 import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscription.SubscriptionSource;
+import et.restlink.sas.kyc.KycAgeEvaluator;
+import et.restlink.sas.kyc.KycSource;
+import et.restlink.sas.location.CellSiteSource;
+import et.restlink.sas.subscriber.dto.KycAgeInfo;
+import et.restlink.sas.subscriber.dto.KycAgeReq;
+import et.restlink.sas.subscriber.dto.LocationAreaInfo;
+import et.restlink.sas.subscriber.dto.LocationReq;
 import et.restlink.sas.subscriber.dto.UeIdInfo;
 import et.restlink.sas.subscriber.dto.UeIdReq;
 
@@ -147,10 +154,21 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
      * @param deviceSource     evidenceSource label of a device-change answer
      * @param forwardingSource evidenceSource label of a call-forwarding answer
      * @param subscription     the subscription-history source
+     * @param cellSites        the cell-site table behind location retrieval (exposure 1.3.0)
+     * @param kyc              the contract-holder source behind KYC age verification (exposure 1.3.0)
      */
     public record Sources(String resolverSource, boolean monitoringViaS6a, String mapSource, String s6aSource,
                           SimChangeSource simChange, IdentityHistory imsiHistory, IdentityHistory imeiHistory,
-                          String deviceSource, String forwardingSource, SubscriptionSource subscription) {
+                          String deviceSource, String forwardingSource, SubscriptionSource subscription,
+                          CellSiteSource cellSites, KycSource kyc) {
+
+        /** Without a cell-site table and without a KYC source: both answer {@code NO_EVIDENCE}. */
+        public Sources(String resolverSource, boolean monitoringViaS6a, String mapSource, String s6aSource,
+                       SimChangeSource simChange, IdentityHistory imsiHistory, IdentityHistory imeiHistory,
+                       String deviceSource, String forwardingSource, SubscriptionSource subscription) {
+            this(resolverSource, monitoringViaS6a, mapSource, s6aSource, simChange, imsiHistory, imeiHistory,
+                    deviceSource, forwardingSource, subscription, CellSiteSource.NONE, KycSource.NONE);
+        }
 
         /** Monitoring, UE ID and operator SIM records only: no history, no subscription source. */
         public Sources(String resolverSource, boolean monitoringViaS6a, String mapSource, String s6aSource,
@@ -203,6 +221,8 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
                 case DEVICE_CHANGE -> deviceChange(evt, evt.request(DeviceChangeReq.class));
                 case CALL_FORWARDING -> callForwarding(evt, evt.request(CallForwardingReq.class));
                 case SUBSCRIPTION -> subscription(evt.request(SubscriptionReq.class));
+                case LOCATION -> location(evt, evt.request(LocationReq.class));
+                case KYC_AGE -> kycAge(evt.request(KycAgeReq.class));
                 case REDEEM -> redeem(evt.context(), evt.request(OperatorTokenRedeemReq.class));
             };
         } catch (InterruptedException e) {
@@ -584,6 +604,55 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
         return ExposureOutcome.ok(new SubscriptionInfo(req.msisdn(), r.subscriberSince().toString(),
                 r.numberAssignedSince().toString(), r.contractType(), r.evaluableFrom().toString(),
                 Instant.now().toString(), source.evidenceSource()));
+    }
+
+    // ---- location (ATI cell → area) ---------------------------------------------------
+
+    /**
+     * The area the own HLR locates the subscriber in: one ATI asking for the location, then the
+     * cell-site table turns the CGI into a circle. No cell in the answer, or a cell the table
+     * does not know, is {@code NO_EVIDENCE}. The cell identity never leaves this method.
+     */
+    private ExposureOutcome<LocationAreaInfo> location(SubscriberQueryEvent evt, LocationReq req)
+            throws InterruptedException {
+        CellSiteSource sites = sources.cellSites() == null ? CellSiteSource.NONE : sources.cellSites();
+        String e164 = "+" + req.msisdn();
+        CompletableFuture<AtiResult> reply = new CompletableFuture<>();
+        ExposureOutcome<AtiResult> got = askMap(evt, new MapInterrogateCommand(evt.activityId(), e164, reply), reply);
+        if (!got.ok()) {
+            return ExposureOutcome.problem(got.problem());
+        }
+        AtiResult r = got.value();
+        if (!r.answered()) {
+            return mapFailure(r.outcome(), r.error());
+        }
+        if (!r.reachable() || r.cell() == null) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the own HLR reports no serving cell");
+        }
+        Optional<CellSiteSource.Site> site = sites.lookup(r.cell());
+        if (site.isEmpty()) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no cell-site record for the serving cell");
+        }
+        Instant now = Instant.now();
+        Integer age = r.location() == null ? null : r.location().ageMinutes();
+        Instant located = age == null ? now : now.minus(java.time.Duration.ofMinutes(age));
+        CellSiteSource.Site s = site.get();
+        return ExposureOutcome.ok(new LocationAreaInfo(req.msisdn(), s.latitude(), s.longitude(), s.radius(),
+                located.toString(), now.toString(), sites.evidenceSource()));
+    }
+
+    // ---- KYC age verification -----------------------------------------------------------
+
+    private ExposureOutcome<KycAgeInfo> kycAge(KycAgeReq req) {
+        KycSource source = sources.kyc() == null ? KycSource.NONE : sources.kyc();
+        Optional<KycSource.Holder> holder = source.lookup("+" + req.msisdn());
+        if (holder.isEmpty()) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no KYC source holds the number");
+        }
+        Instant now = Instant.now();
+        return ExposureOutcome.ok(KycAgeEvaluator.evaluate(holder.get(), req,
+                java.time.LocalDate.ofInstant(now, java.time.ZoneOffset.UTC), now.toString(),
+                source.evidenceSource()));
     }
 
     // ---- operator token ------------------------------------------------------

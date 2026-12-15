@@ -166,6 +166,25 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
     @Inject
     Ts43Config ts43Config;
 
+    @Inject
+    et.restlink.sas.location.LocationConfig locationConfig;
+
+    @Inject
+    et.restlink.sas.kyc.KycConfig kycConfig;
+
+    /** Lab cell-site table and serving cells (location retrieval); lab profile only, refused under prod. */
+    @Inject
+    @ConfigProperty(name = et.restlink.sas.location.LabLocationTable.PROPERTY)
+    Optional<String> labLocationJson = Optional.empty();
+
+    /** Lab contract-holder table (KYC age verification); lab profile only, refused under prod. */
+    @Inject
+    @ConfigProperty(name = et.restlink.sas.kyc.LabKycTable.PROPERTY)
+    Optional<String> labKycJson = Optional.empty();
+
+    private volatile et.restlink.sas.location.LabLocationTable labLocation =
+            et.restlink.sas.location.LabLocationTable.empty();
+
     /** Lab subscriber table for the in-memory backends; see {@link #parseLabSubscribers}. */
     static final String LAB_SUBSCRIBERS = "sas.ecs.lab.subscribers-json";
 
@@ -217,6 +236,13 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
         // Before any transport starts: a SIM-change setting outside the contract refuses the boot.
         simChangeConfig.validate();
         subscriptionConfig.validate();
+        locationConfig.validate();
+        kycConfig.validate();
+        refuseLocationKycFixturesUnderProd(ConfigUtils.getProfiles(), locationConfig.source(),
+                labLocationJson == null ? null : labLocationJson.orElse(null), kycConfig.source(),
+                labKycJson == null ? null : labKycJson.orElse(null));
+        labLocation = et.restlink.sas.location.LabLocationTable.parse(
+                labLocationJson == null ? null : labLocationJson.orElse(null));
         // Same rule for the lab subscriber table: outside the format, no boot.
         useLabSubscribers(parseLabSubscribers(labSubscribersJson == null ? null : labSubscribersJson.orElse(null)));
         if (!labSubscribers.isEmpty()) {
@@ -284,6 +310,50 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
             throw new IllegalStateException(Ts43Config.LEGACY_SHAPE
                     + "=true serves the former /ts43/challenge + /ts43/respond shape — refused under the prod profile");
         }
+    }
+
+    /**
+     * Under prod no cell-site or KYC fixture may be on: they are invented coordinates and
+     * invented people. Names the property, never its content.
+     */
+    static void refuseLocationKycFixturesUnderProd(List<String> profiles, String locationSource,
+                                                   String labLocationJson, String kycSource, String labKycJson) {
+        if (profiles == null || profiles.stream().noneMatch(p -> "prod".equalsIgnoreCase(p))) {
+            return;
+        }
+        if (et.restlink.sas.location.LocationConfig.SOURCE_LAB.equals(
+                et.restlink.sas.location.LocationConfig.normalize(locationSource)) || !blank(labLocationJson)) {
+            throw new IllegalStateException(et.restlink.sas.location.LocationConfig.SOURCE
+                    + "=lab / " + et.restlink.sas.location.LabLocationTable.PROPERTY
+                    + " are invented coordinates — refused under the prod profile");
+        }
+        if (et.restlink.sas.kyc.KycConfig.SOURCE_LAB.equals(et.restlink.sas.kyc.KycConfig.normalize(kycSource))
+                || !blank(labKycJson)) {
+            throw new IllegalStateException(et.restlink.sas.kyc.KycConfig.SOURCE + "=lab / "
+                    + et.restlink.sas.kyc.LabKycTable.PROPERTY
+                    + " are invented people — refused under the prod profile");
+        }
+    }
+
+    /** {@code sas.ecs.location.source}: {@code lab} reads the lab cell-site table, {@code none} has nothing. */
+    private et.restlink.sas.location.CellSiteSource cellSiteSource() {
+        if (!et.restlink.sas.location.LocationConfig.SOURCE_LAB.equals(locationConfig.source())) {
+            return et.restlink.sas.location.CellSiteSource.NONE;
+        }
+        LOG.warn("[ECS] cell sites are the LAB TABLE ({}) — never in production",
+                et.restlink.sas.location.LabLocationTable.PROPERTY);
+        return labLocation.source();
+    }
+
+    /** {@code sas.ecs.kyc.source}: {@code lab} reads the lab KYC table, {@code none} has nothing. */
+    private et.restlink.sas.kyc.KycSource kycSource() {
+        if (!et.restlink.sas.kyc.KycConfig.SOURCE_LAB.equals(kycConfig.source())) {
+            return et.restlink.sas.kyc.KycSource.NONE;
+        }
+        et.restlink.sas.kyc.LabKycTable table = et.restlink.sas.kyc.LabKycTable.parse(
+                labKycJson == null ? null : labKycJson.orElse(null));
+        LOG.warn("[ECS] KYC holders are the LAB TABLE ({} rows) — never in production", table.size());
+        return table.source();
     }
 
     /** Auth vectors: MAP SAI (own HLR) or Diameter SWx MAR (own HSS); lab: in-memory. */
@@ -364,7 +434,7 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
                 liveS6a ? "S6A_ULR" : "LAB_HSS", simChange,
                 usesImsiHistory(simChangeConfig.source()) ? histories.imsi() : null,
                 histories.imei(), SubscriberSbb.IMEI_HISTORY,
-                liveMap ? "MAP_ATSI" : "LAB_HLR", subscriptionSource());
+                liveMap ? "MAP_ATSI" : "LAB_HLR", subscriptionSource(), cellSiteSource(), kycSource());
         container.registerSbbType(SubscriberSbb.class,
                 () -> new SubscriberSbb(exposureCoordinator, sources, redemption));
         container.mapEventToSbb(SubscriberQueryEvent.class, "SubscriberSbb");
@@ -450,6 +520,7 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
                     lab.seedForwarding(row.msisdn(), fwd);
                 }
             }
+            labLocation.serving().forEach(lab::seedCell);
             lab.setImeiObserver(observer(histories.imei()));
             inMemoryMapBackend = lab;
             backend = lab;
@@ -846,6 +917,18 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
     public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.DeviceChangeInfo>> retrieveDeviceChange(
             ExposureContext ctx, et.restlink.sas.subscriber.dto.DeviceChangeReq req) {
         return submit(SubscriberQueryEvent.Operation.DEVICE_CHANGE, ctx, req, null);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.LocationAreaInfo>> retrieveLocation(
+            ExposureContext ctx, et.restlink.sas.subscriber.dto.LocationReq req) {
+        return submit(SubscriberQueryEvent.Operation.LOCATION, ctx, req, null);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.KycAgeInfo>> verifyKycAge(
+            ExposureContext ctx, et.restlink.sas.subscriber.dto.KycAgeReq req) {
+        return submit(SubscriberQueryEvent.Operation.KYC_AGE, ctx, req, null);
     }
 
     @Override

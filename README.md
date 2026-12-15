@@ -6,7 +6,7 @@ Network-side **silent authentication** for Ethiopian banks (Restlink VAS above E
 Telecom): prove that the phone currently on the network owns the claimed number —
 **no password re-entry, no SMS OTP** on the happy path — behind standard **CAMARA** APIs
 (Number Verification v1.0.0 and v2.1.x, SIM Swap, Device Swap, Call Forwarding Signal, Number Recycling,
-KYC Tenure, OTP SMS fallback, ICM OAuth).
+KYC Tenure, Device Location Retrieval/Verification, KYC Age Verification, OTP SMS fallback, ICM OAuth).
 
 | Method | Root of trust | Needs cellular data? | Where it runs |
 |---|---|---|---|

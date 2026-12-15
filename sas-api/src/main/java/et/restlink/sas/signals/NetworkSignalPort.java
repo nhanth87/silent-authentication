@@ -28,6 +28,16 @@ public interface NetworkSignalPort {
     /** Subscription history of the number (sas-ecs {@code /subscription/retrieve}); null = none. */
     SubscriptionEvidence subscription(String msisdnE164);
 
+    /** The area the network locates the number in (sas-ecs {@code /location/retrieve}); null = none. */
+    default AreaEvidence location(String msisdnE164) {
+        return null;
+    }
+
+    /** The contract holder's age check (sas-ecs {@code /kyc-age/verify}); null = no evidence. */
+    default KycAgeEvidence kycAge(String msisdnE164, KycAgeQuery query) {
+        return null;
+    }
+
     /** A port that knows nothing: every answer is "no evidence". */
     NetworkSignalPort NONE = new NetworkSignalPort() {
         @Override

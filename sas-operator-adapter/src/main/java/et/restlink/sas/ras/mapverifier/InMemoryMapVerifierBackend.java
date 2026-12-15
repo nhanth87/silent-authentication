@@ -39,6 +39,7 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
 
     private final Map<String, Subscriber> subscribers = new ConcurrentHashMap<>();
     private final Map<String, String> imeis = new ConcurrentHashMap<>();
+    private final Map<String, et.restlink.sas.model.CellIdentity> cells = new ConcurrentHashMap<>();
     private final Map<String, Map<ForwardingType, Boolean>> forwardings = new ConcurrentHashMap<>();
     private volatile IdentityObserver imeiObserver;
     private final long simulatedLatencyMs;
@@ -61,6 +62,11 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
     /** Lab IMEI of a seeded subscriber (14-16 digits), reported by {@link #interrogate}. */
     public void seedImei(String msisdn, String imei) {
         imeis.put(msisdn, imei);
+    }
+
+    /** Lab serving cell of a seeded subscriber, reported by {@link #interrogate} as the CGI of an ATI. */
+    public void seedCell(String msisdn, et.restlink.sas.model.CellIdentity cell) {
+        cells.put(msisdn, cell);
     }
 
     /** Lab forwarding state of a seeded subscriber: the services the "HLR" reports. */
@@ -90,7 +96,7 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
         }
         boolean located = expectedRegion.equalsIgnoreCase(s.vlrRegion());
         return CompletableFuture.completedFuture(AtiResult.answered(s.attached(), true,
-                LabLocation.of(located), tacSnr != null));
+                LabLocation.of(located), tacSnr != null, cells.get(msisdn)));
     }
 
     /** Lab stand-in for the ATSI questions: the seeded services, or none reported. */

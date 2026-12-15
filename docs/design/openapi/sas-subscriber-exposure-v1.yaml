@@ -17,7 +17,10 @@ info:
   # and no change was observed since then — the network-observed IMSI history). New
   # operations RetrieveDeviceChange, RetrieveCallForwarding and RetrieveSubscription, each
   # with its own scope. Every v1.1.0 request and answer is unchanged.
-  version: 1.2.0
+  # 1.3.0 (2026-12-16): new operations RetrieveLocation and VerifyKycAge, each with its own
+  # scope. RetrieveLocation answers the area (circle) of the serving cell, revising ADR R8:
+  # the cell identity still never leaves sas-ecs. Every v1.2.0 request and answer is unchanged.
+  version: 1.3.0
   summary: 3GPP-inspired subscriber exposure between the CAMARA gateway and the entitlement server.
   description: |
     Internal API of the Restlink Silent Auth Service. **Caller: sas-camara only.**
@@ -543,6 +546,102 @@ paths:
         '503': {$ref: '#/components/responses/503'}
         '504': {$ref: '#/components/responses/504'}
 
+  /location/retrieve:
+    post:
+      tags: [Location (extension)]
+      summary: The area the network locates a subscriber in.
+      description: |
+        Vendor extension (1.3.0). One MAP ATI to the own HLR asks for the location; the CGI of the
+        answer is mapped to a circle by the cell-site table (`sas.ecs.location.source`: `lab`, or
+        `none`, the production default until an operator cell database exists, which answers 404).
+        The cell identity stays in sas-ecs. Backs CAMARA Location Retrieval, Verification and
+        Geofencing.
+      operationId: RetrieveLocation
+      x-required-scope: exposure:location
+      x-sas-stage-budget-ms: 2000
+      x-deviation:
+        - field: whole operation
+          3gpp: not defined
+          here: extension
+          why: the TS 29.122 LOCATION_REPORTING report carries no area by design (R8); CAMARA Location needs one.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XSasBudgetMs'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocationReq'
+            example: {afId: sas-camara, msisdn: '251911111111'}
+      responses:
+        '200':
+          description: The area the subscriber is located in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocationAreaInfo'
+        '400': {$ref: '#/components/responses/400'}
+        '401': {$ref: '#/components/responses/401'}
+        '403': {$ref: '#/components/responses/403'}
+        '404':
+          description: '`NO_EVIDENCE` — no serving cell, or no cell-site record for it.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/ProblemDetails'}
+        '429': {$ref: '#/components/responses/429'}
+        '500': {$ref: '#/components/responses/500'}
+        '502': {$ref: '#/components/responses/502'}
+        '503': {$ref: '#/components/responses/503'}
+        '504': {$ref: '#/components/responses/504'}
+
+  /kyc-age/verify:
+    post:
+      tags: [KYC age (extension)]
+      summary: Age-threshold check of the contract holder.
+      description: |
+        Vendor extension (1.3.0). Answered from the configured KYC source (`sas.ecs.kyc.source`):
+        `lab`, or `none` (the production default until an operator KYC adapter exists) which
+        answers 404. The identity attributes are compared inside sas-ecs and never logged.
+        Backs CAMARA KYC Age Verification.
+      operationId: VerifyKycAge
+      x-required-scope: exposure:kyc-age
+      x-sas-stage-budget-ms: 200
+      x-deviation:
+        - field: whole operation
+          3gpp: not defined
+          here: extension
+          why: contract-holder identity is BSS/KYC data, not network data.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XSasBudgetMs'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KycAgeReq'
+            example: {afId: sas-camara, msisdn: '251911111111', ageThreshold: 18}
+      responses:
+        '200':
+          description: The age check of the contract holder.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KycAgeInfo'
+        '400': {$ref: '#/components/responses/400'}
+        '401': {$ref: '#/components/responses/401'}
+        '403': {$ref: '#/components/responses/403'}
+        '404':
+          description: '`NO_EVIDENCE` — no KYC source holds the number.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/ProblemDetails'}
+        '429': {$ref: '#/components/responses/429'}
+        '500': {$ref: '#/components/responses/500'}
+        '503': {$ref: '#/components/responses/503'}
+        '504': {$ref: '#/components/responses/504'}
+
   /operator-token/redeem:
     post:
       tags: [Operator token (extension)]
@@ -641,6 +740,8 @@ components:
             exposure:device-change: RetrieveDeviceChange
             exposure:call-forwarding: RetrieveCallForwarding
             exposure:subscription: RetrieveSubscription
+            exposure:location: RetrieveLocation
+            exposure:kyc-age: VerifyKycAge
             exposure:operator-token: RedeemOperatorToken
 
   parameters:
@@ -971,6 +1072,60 @@ components:
           description: When sas-ecs obtained the evidence.
           type: string
           format: date-time
+        evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
+      additionalProperties: false
+
+    LocationReq:
+      type: object
+      required: [afId, msisdn]
+      properties:
+        afId: {$ref: '#/components/schemas/AfId'}
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        maxAgeSeconds: {type: integer, minimum: 0}
+      additionalProperties: false
+
+    LocationAreaInfo:
+      type: object
+      required: [msisdn, latitude, longitude, radius, lastLocationTime, eventTime, evidenceSource]
+      properties:
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        latitude: {type: number, minimum: -90, maximum: 90}
+        longitude: {type: number, minimum: -180, maximum: 180}
+        radius: {type: number, minimum: 1, description: Metres.}
+        lastLocationTime: {type: string, format: date-time}
+        eventTime: {type: string, format: date-time}
+        evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
+      additionalProperties: false
+
+    KycAgeReq:
+      type: object
+      required: [afId, msisdn, ageThreshold]
+      properties:
+        afId: {$ref: '#/components/schemas/AfId'}
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        ageThreshold: {type: integer, minimum: 0, maximum: 120}
+        idDocument: {type: string, maxLength: 50}
+        name: {type: string, maxLength: 256}
+        givenName: {type: string, maxLength: 100}
+        familyName: {type: string, maxLength: 150}
+        middleNames: {type: string, maxLength: 100}
+        familyNameAtBirth: {type: string, maxLength: 150}
+        birthdate: {type: string, format: date}
+        email: {type: string, maxLength: 254}
+        includeContentLock: {type: boolean}
+        includeParentalControl: {type: boolean}
+      additionalProperties: false
+
+    KycAgeInfo:
+      type: object
+      required: [ageCheck, eventTime, evidenceSource]
+      properties:
+        ageCheck: {type: string, enum: ['true', 'false', not_available]}
+        verifiedStatus: {type: boolean}
+        identityMatchScore: {type: integer, minimum: 0, maximum: 100}
+        contentLock: {type: string, enum: ['true', 'false', not_available]}
+        parentalControl: {type: string, enum: ['true', 'false', not_available]}
+        eventTime: {type: string, format: date-time}
         evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
       additionalProperties: false
 

@@ -21,6 +21,10 @@ import et.restlink.sas.subscriber.dto.CallForwardingInfo;
 import et.restlink.sas.subscriber.dto.CallForwardingReq;
 import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
 import et.restlink.sas.subscriber.dto.DeviceChangeReq;
+import et.restlink.sas.subscriber.dto.KycAgeInfo;
+import et.restlink.sas.subscriber.dto.KycAgeReq;
+import et.restlink.sas.subscriber.dto.LocationAreaInfo;
+import et.restlink.sas.subscriber.dto.LocationReq;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
 import et.restlink.sas.subscriber.dto.SubscriptionInfo;
 import et.restlink.sas.subscriber.dto.SubscriptionReq;
@@ -103,6 +107,18 @@ public final class ExposureClient implements SubscriberService {
     public CompletableFuture<ExposureOutcome<DeviceChangeInfo>> retrieveDeviceChange(
             ExposureContext ctx, DeviceChangeReq req) {
         return post(ExposureApi.DEVICE_CHANGE_PATH, ctx, req, DeviceChangeInfo.class);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<LocationAreaInfo>> retrieveLocation(
+            ExposureContext ctx, LocationReq req) {
+        return post(ExposureApi.LOCATION_PATH, ctx, req, LocationAreaInfo.class);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<KycAgeInfo>> verifyKycAge(
+            ExposureContext ctx, KycAgeReq req) {
+        return post(ExposureApi.KYC_AGE_PATH, ctx, req, KycAgeInfo.class);
     }
 
     @Override

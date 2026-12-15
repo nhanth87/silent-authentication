@@ -4,7 +4,8 @@
 #   → HLR simulator over MAP (ATI, ATSI, SendIMSI) on SCTP.
 #
 #   SIM Swap 2.2.0, Device Swap 1.1.0, Call Forwarding Signal 0.5.0, Number Recycling 0.3.0,
-#   KYC Tenure 0.3.0 (docs/design/fraud-signal-apis.md). The HLR simulator's control API
+#   KYC Tenure 0.3.0, Device Location Retrieval 1.0.0 / Verification 3.1.0 and KYC Age
+#   Verification 0.3.0 (docs/design/fraud-signal-apis.md). The HLR simulator's control API
 #   changes the network between calls: another IMSI (SIM swap), another IMEI (device swap),
 #   forwarding services on.
 #
@@ -34,11 +35,17 @@ sleep 1
 N=+251911111111
 LAB='[{"msisdn":"+251911111111","imsi":"655010000000001","hasSim":true,"activation":{"hoursAgo":9000},
   "subscription":{"subscriberSinceDaysAgo":400,"numberAssignedDaysAgo":200,"contractType":"PAYM","evaluableFromDaysAgo":730}}]'
+LOCATION='{"plmn":"636-01","cells":[
+  {"lac":100,"cellId":1001,"latitude":9.03,"longitude":38.74,"radius":800},
+  {"lac":100,"cellId":2002,"latitude":9.5,"longitude":38.9,"radius":1000}]}'
+KYC='[{"msisdn":"+251911111111","birthdate":"1990-05-01","givenName":"Abebe","familyName":"Kebede",
+  "idDocument":"ET123","verified":true,"contentLock":false}]'
 CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none",
   "grant_types":["client_credentials"],"redirect_uris":["https://bank.example/cb"],
   "scopes":["sim-swap:check","sim-swap:retrieve-date","device-swap:check","device-swap:retrieve-date",
     "call-forwarding-signal:unconditional-forwarding:check","call-forwarding-signal:forwardings:retrieve",
-    "number-recycling:check","kyc-tenure:check-tenure"],
+    "number-recycling:check","kyc-tenure:check-tenure","location-retrieval:read",
+    "location-verification:verify","kyc-age-verification:verify"],
   "purposes":["dpv:FraudPreventionAndDetection"]}]}'
 
 (cd "$OUT/hlr" && exec "$JAVA" --add-modules jdk.sctp -Dsas.log.dir="$OUT/hlr" \
@@ -48,6 +55,8 @@ HLR_PID=$!
 (cd "$OUT/ecs" && SAS_TRANSPORT_AUTHVECTOR=map SAS_TRANSPORT_MAP=jss7 \
   SAS_BINDING_SOURCE_ORDER=map-smi SAS_ECS_SIM_CHANGE_SOURCE=lab,imsi-history \
   SAS_ECS_SUBSCRIPTION_SOURCE=lab SAS_ECS_LAB_SUBSCRIBERS_JSON="$(tr -d '\n ' <<<"$LAB")" \
+  SAS_ECS_LOCATION_SOURCE=lab SAS_ECS_LAB_LOCATION_JSON="$(tr -d '\n' <<<"$LOCATION")" \
+  SAS_ECS_KYC_SOURCE=lab SAS_ECS_LAB_KYC_JSON="$(tr -d '\n' <<<"$KYC")" \
   SAS_TRANSPORT_JSS7_CONFIG="$REPO/sas-ecs-host/src/main/resources/ss7-ecs.json" \
   exec "$JAVA" --add-modules jdk.sctp -Dquarkus.profile=lab -Dsas.log.dir="$OUT/ecs" \
   -jar "$REPO/sas-ecs-host/target/quarkus-app/quarkus-run.jar" >"$OUT/ecs/stdout.log" 2>&1) &
@@ -174,6 +183,51 @@ expect "before the threshold -> 400 OUT_OF_RANGE" \
   "$(api /kyc-tenure/v0.3/check-tenure kyc-tenure:check-tenure "{\"phoneNumber\":\"$N\",\"tenureDate\":\"$(day -800)\"}")" \
   "400 " OUT_OF_RANGE
 
+echo "== Device Location Retrieval 1.0.0 / Verification 3.1.0 (ATI cell -> cell-site circle)"
+expect "retrieve: the serving cell as a circle" \
+  "$(api /location-retrieval/v1/retrieve location-retrieval:read "{\"device\":{\"phoneNumber\":\"$N\"}}")" \
+  '200 {"lastLocationTime":"' '"areaType":"CIRCLE"' '"latitude":9.03' '"radius":800.0'
+expect "retrieve: maxSurface below the circle -> 422 UNABLE_TO_FULFILL_MAX_SURFACE" \
+  "$(api /location-retrieval/v1/retrieve location-retrieval:read "{\"device\":{\"phoneNumber\":\"$N\"},\"maxSurface\":1000}")" \
+  "422 " LOCATION_RETRIEVAL.UNABLE_TO_FULFILL_MAX_SURFACE
+expect "retrieve: an IPv4 device -> 422 UNSUPPORTED_IDENTIFIER" \
+  "$(api /camara/location-retrieval/v1/retrieve location-retrieval:read '{"device":{"ipv4Address":{"publicAddress":"203.0.113.5"}}}')" \
+  "422 " UNSUPPORTED_IDENTIFIER
+expect "verify: a 5 km circle around the cell -> TRUE" \
+  "$(api /location-verification/v3/verify location-verification:verify "{\"device\":{\"phoneNumber\":\"$N\"},\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":9.03,\"longitude\":38.74},\"radius\":5000}}")" \
+  '200 {"verificationResult":"TRUE"'
+expect "verify: a circle 111 km away -> FALSE" \
+  "$(api /location-verification/v3/verify location-verification:verify "{\"device\":{\"phoneNumber\":\"$N\"},\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":10.03,\"longitude\":38.74},\"radius\":5000}}")" \
+  '200 {"verificationResult":"FALSE"'
+expect "verify: a circle half covering the cell -> PARTIAL + matchRate" \
+  "$(api /camara/location-verification/v3/verify location-verification:verify "{\"device\":{\"phoneNumber\":\"$N\"},\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":9.0372,\"longitude\":38.74},\"radius\":800}}")" \
+  '"verificationResult":"PARTIAL"' '"matchRate":'
+hlr "{\"msisdn\":\"$N\",\"cell\":2002}"
+expect "the subscriber moves to another cell -> verify FALSE for the first circle" \
+  "$(api /location-verification/v3/verify location-verification:verify "{\"device\":{\"phoneNumber\":\"$N\"},\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":9.03,\"longitude\":38.74},\"radius\":5000}}")" \
+  '"verificationResult":"FALSE"'
+hlr "{\"msisdn\":\"$N\",\"cell\":3003}"
+expect "a cell with no site record -> 422 UNABLE_TO_LOCATE, never an area" \
+  "$(api /location-retrieval/v1/retrieve location-retrieval:read "{\"device\":{\"phoneNumber\":\"$N\"}}")" \
+  "422 " LOCATION_RETRIEVAL.UNABLE_TO_LOCATE
+hlr "{\"msisdn\":\"$N\",\"cell\":1001}"
+
+echo "== KYC Age Verification 0.3.0 (holder born 1990-05-01, verified, no content lock)"
+expect "age 18 -> true, verified, full match, contentLock false" \
+  "$(api /kyc-age-verification/v0.3/verify kyc-age-verification:verify "{\"phoneNumber\":\"$N\",\"ageThreshold\":18,\"givenName\":\"Abebe\",\"includeContentLock\":true,\"includeParentalControl\":true}")" \
+  '200 ' '"ageCheck":"true"' '"verifiedStatus":true' '"identityMatchScore":100' '"contentLock":"false"' '"parentalControl":"not_available"'
+expect "age 120 -> false" \
+  "$(api /camara/kyc-age-verification/v0.3/verify kyc-age-verification:verify "{\"phoneNumber\":\"$N\",\"ageThreshold\":120}")" \
+  '"ageCheck":"false"'
+expect "wrong name lowers the score only" \
+  "$(api /kyc-age-verification/v0.3/verify kyc-age-verification:verify "{\"phoneNumber\":\"$N\",\"ageThreshold\":18,\"givenName\":\"Chaltu\"}")" \
+  '"ageCheck":"true"' '"identityMatchScore":0'
+expect "ageThreshold 121 -> 400 OUT_OF_RANGE" \
+  "$(api /kyc-age-verification/v0.3/verify kyc-age-verification:verify "{\"phoneNumber\":\"$N\",\"ageThreshold\":121}")" \
+  "400 " OUT_OF_RANGE
+expect "unknown number -> 404" \
+  "$(api /kyc-age-verification/v0.3/verify kyc-age-verification:verify '{"phoneNumber":"+251900000000","ageThreshold":18}')" "404 "
+
 echo "== gates"
 expect "2-legged token, no phoneNumber -> 422 MISSING_IDENTIFIER" \
   "$(api /device-swap/v1/check device-swap:check '{}')" "422 " MISSING_IDENTIFIER
@@ -187,9 +241,10 @@ expect "unknown body field -> 400 INVALID_ARGUMENT" \
   "$(api /device-swap/v1/check device-swap:check "{\"phoneNumber\":\"$N\",\"x\":1}")" "400 " INVALID_ARGUMENT
 
 echo "== privacy and wire"
-if grep -qE '6550[0-9]{11}|35[0-9]{13,14}' "$OUT/camara-answers.txt"; then
-  echo "   FAIL an IMSI or IMEI reached a CAMARA answer"; fails=$((fails + 1))
-else echo "   OK   no IMSI and no IMEI in $(wc -l <"$OUT/camara-answers.txt") CAMARA answers"; oks=$((oks + 1)); fi
+if grep -qE '6550[0-9]{11}|35[0-9]{13,14}' "$OUT/camara-answers.txt" \
+   || grep -qiE '"(imsi|imei|cellId|lac)"' "$OUT/camara-answers.txt"; then
+  echo "   FAIL an IMSI, IMEI or cell id reached a CAMARA answer"; fails=$((fails + 1))
+else echo "   OK   no IMSI, IMEI or cell id in $(wc -l <"$OUT/camara-answers.txt") CAMARA answers"; oks=$((oks + 1)); fi
 kill "$TCPDUMP" 2>/dev/null || true; wait "$TCPDUMP" 2>/dev/null || true
 opcount() { tshark -r "$OUT/fraud-signals-smoke.pcap" -Y "gsm_old.localValue == $1" 2>/dev/null | wc -l; }
 ati=$(opcount 71); atsi=$(opcount 62); psi=$(opcount 70); sai=$(opcount 56)

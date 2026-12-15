@@ -27,7 +27,7 @@ public final class SubscriberQueryEvent implements SleeEvent {
 
     /** The operations of the exposure contract (1.2.0). */
     public enum Operation {
-        UE_ID, MONITORING, SIM_CHANGE, DEVICE_CHANGE, CALL_FORWARDING, SUBSCRIPTION, REDEEM
+        UE_ID, MONITORING, SIM_CHANGE, DEVICE_CHANGE, CALL_FORWARDING, SUBSCRIPTION, LOCATION, KYC_AGE, REDEEM
     }
 
     private final String activityId;

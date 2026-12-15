@@ -49,6 +49,9 @@ import java.util.UUID;
  *     numberRecycled(t, n, date)        → POST /number-recycling/v0.3/check          {phoneNumberRecycled}
  *     kycTenure(t, n, date)             → POST /kyc-tenure/v0.3/check-tenure         {tenureDateCheck}
  *     riskSignals(n, simH, deviceH)     → the three login checks, one token each; null = unknown
+ *     locationRetrieve(t, n, maxAge)    → POST /location-retrieval/v1/retrieve       {lastLocationTime, area}
+ *     locationVerify(t, n, circle, age) → POST /location-verification/v3/verify      TRUE | FALSE | PARTIAL
+ *     kycAgeVerify(t, n, age, identity) → POST /kyc-age-verification/v0.3/verify     {ageCheck}
  *  alt  ciba(loginHint)     → /bc-authorize + poll /token  (operatortoken:, ipport:, tel:)
  *  alt  jwtBearer(subject)  → /token grant_type=jwt-bearer  (operatortoken:, tel:)
  *  alt  verifyWithOperatorToken(tk, number) → jwtBearer(operatortoken:tk) + verify
@@ -81,6 +84,9 @@ public final class NumberVerificationBackend {
     public static final String SCOPE_FORWARDINGS_RETRIEVE = "call-forwarding-signal:forwardings:retrieve";
     public static final String SCOPE_NUMBER_RECYCLING_CHECK = "number-recycling:check";
     public static final String SCOPE_KYC_TENURE_CHECK = "kyc-tenure:check-tenure";
+    public static final String SCOPE_LOCATION_RETRIEVE = "location-retrieval:read";
+    public static final String SCOPE_LOCATION_VERIFY = "location-verification:verify";
+    public static final String SCOPE_KYC_AGE_VERIFY = "kyc-age-verification:verify";
     static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
     static final String JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
     static final String CIBA_GRANT = "urn:openid:params:grant-type:ciba";
@@ -176,6 +182,40 @@ public final class NumberVerificationBackend {
 
         public String basePath() {
             return basePath;
+        }
+    }
+
+    /** A circle: centre in degrees, radius in metres. */
+    public record Circle(double latitude, double longitude, double radius) {}
+
+    /** Device Location Retrieval answer: where the network locates the device, and since when. */
+    public record DeviceLocation(Instant lastLocationTime, Circle area) {}
+
+    /**
+     * Device Location Verification answer: {@code result} is exactly TRUE, FALSE or PARTIAL;
+     * {@code matchRate} (1..99) only with PARTIAL.
+     */
+    public record LocationVerification(String result, Integer matchRate, Instant lastLocationTime) {}
+
+    /** What the bank already knows about the contract holder; every field is optional. */
+    public record KycIdentity(String idDocument, String name, String givenName, String familyName,
+                              String middleNames, String familyNameAtBirth, LocalDate birthdate, String email) {
+        public static KycIdentity none() {
+            return new KycIdentity(null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /**
+     * KYC Age Verification answer. {@code ageCheck} is "true", "false" or "not_available" (never a
+     * boolean: not_available is not "false"); the other fields are null when the operator did
+     * not send them.
+     */
+    public record AgeCheck(String ageCheck, Boolean verifiedStatus, Integer identityMatchScore,
+                           String contentLock, String parentalControl) {
+
+        /** True only for an explicit "true": the holder is of age. */
+        public boolean ofAge() {
+            return "true".equals(ageCheck);
         }
     }
 
@@ -655,6 +695,137 @@ public final class NumberVerificationBackend {
             throw new NvApiException(r.statusCode(), "invalid_response", "no devicePhoneNumberVerified boolean");
         }
         return "true".equals(verified);
+    }
+
+    // -------------------------------------------------------------- location + KYC age
+
+    /**
+     * {@code POST /location-retrieval/v1/retrieve}: where the network locates the device. With a
+     * 2-legged token the number goes in {@code device}; with a 3-legged one pass null. Anything
+     * but a complete circle is an exception, never a location. {@code maxAgeSeconds} null = any age.
+     */
+    public DeviceLocation locationRetrieve(AccessToken token, String phoneNumber, Integer maxAgeSeconds)
+            throws IOException, InterruptedException {
+        HttpResponse<String> r = camaraPost(token, "/location-retrieval/v1/retrieve", null,
+                locationExtra(phoneNumber, null, maxAgeSeconds));
+        if (r.statusCode() != 200) {
+            throw NvApiException.of(r.statusCode(), json(r));
+        }
+        Map<String, String> top = json(r);
+        Instant at = instantOf(top.get("lastLocationTime"));
+        Circle area = circleOf(r.body(), "area");
+        if (at == null || area == null || !r.body().contains("\"CIRCLE\"")) {
+            throw new NvApiException(200, "invalid_response", "no complete circle location");
+        }
+        return new DeviceLocation(at, area);
+    }
+
+    /**
+     * {@code POST /location-verification/v3/verify}: is the device inside {@code area}? The
+     * result is exactly TRUE, FALSE or PARTIAL; a 422 (cannot locate, location too old) is an
+     * {@link NvApiException}, never a verdict.
+     */
+    public LocationVerification locationVerify(AccessToken token, String phoneNumber, Circle area,
+                                               Integer maxAgeSeconds) throws IOException, InterruptedException {
+        Objects.requireNonNull(area, "area");
+        String areaJson = "\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":" + area.latitude()
+                + ",\"longitude\":" + area.longitude() + "},\"radius\":" + area.radius() + "}";
+        HttpResponse<String> r = camaraPost(token, "/location-verification/v3/verify", null,
+                locationExtra(phoneNumber, areaJson, maxAgeSeconds));
+        Map<String, String> answer = json(r);
+        if (r.statusCode() != 200) {
+            throw NvApiException.of(r.statusCode(), answer);
+        }
+        String result = answer.get("verificationResult");
+        Instant at = instantOf(answer.get("lastLocationTime"));
+        if (!"TRUE".equals(result) && !"FALSE".equals(result) && !"PARTIAL".equals(result) || at == null) {
+            throw new NvApiException(200, "invalid_response", "no verificationResult");
+        }
+        Integer rate = answer.get("matchRate") == null ? null : Integer.valueOf(answer.get("matchRate"));
+        return new LocationVerification(result, rate, at);
+    }
+
+    /** {@code POST /kyc-age-verification/v0.3/verify}: is the contract holder at least {@code ageThreshold}? */
+    public AgeCheck kycAgeVerify(AccessToken token, String phoneNumber, int ageThreshold, KycIdentity identity,
+                                 boolean includeContentLock, boolean includeParentalControl)
+            throws IOException, InterruptedException {
+        KycIdentity who = identity == null ? KycIdentity.none() : identity;
+        StringBuilder extra = new StringBuilder("\"ageThreshold\":").append(ageThreshold);
+        appendText(extra, "idDocument", who.idDocument());
+        appendText(extra, "name", who.name());
+        appendText(extra, "givenName", who.givenName());
+        appendText(extra, "familyName", who.familyName());
+        appendText(extra, "middleNames", who.middleNames());
+        appendText(extra, "familyNameAtBirth", who.familyNameAtBirth());
+        appendText(extra, "birthdate", who.birthdate() == null ? null : who.birthdate().toString());
+        appendText(extra, "email", who.email());
+        if (includeContentLock) {
+            extra.append(",\"includeContentLock\":true");
+        }
+        if (includeParentalControl) {
+            extra.append(",\"includeParentalControl\":true");
+        }
+        HttpResponse<String> r = camaraPost(token, "/kyc-age-verification/v0.3/verify", phoneNumber, extra.toString());
+        Map<String, String> answer = json(r);
+        if (r.statusCode() != 200) {
+            throw NvApiException.of(r.statusCode(), answer);
+        }
+        String check = answer.get("ageCheck");
+        // The spec's ageCheck is a string: a JSON boolean is not an answer, whatever its text.
+        if (!r.body().matches("(?s).*\"ageCheck\"\\s*:\\s*\".*")
+                || !"true".equals(check) && !"false".equals(check) && !"not_available".equals(check)) {
+            throw new NvApiException(200, "invalid_response", "no ageCheck");
+        }
+        return new AgeCheck(check, answer.get("verifiedStatus") == null ? null : "true".equals(answer.get("verifiedStatus")),
+                answer.get("identityMatchScore") == null ? null : Integer.valueOf(answer.get("identityMatchScore")),
+                answer.get("contentLock"), answer.get("parentalControl"));
+    }
+
+    private static String locationExtra(String phoneNumber, String areaJson, Integer maxAgeSeconds) {
+        StringBuilder b = new StringBuilder();
+        if (phoneNumber != null) {
+            b.append("\"device\":{\"phoneNumber\":\"").append(FlatJson.escape(phoneNumber)).append("\"}");
+        }
+        if (areaJson != null) {
+            b.append(b.length() > 0 ? "," : "").append(areaJson);
+        }
+        if (maxAgeSeconds != null) {
+            b.append(b.length() > 0 ? "," : "").append("\"maxAge\":").append(maxAgeSeconds);
+        }
+        return b.length() == 0 ? null : b.toString();
+    }
+
+    private static void appendText(StringBuilder b, String name, String value) {
+        if (value != null) {
+            b.append(",\"").append(name).append("\":\"").append(FlatJson.escape(value)).append('"');
+        }
+    }
+
+    private static Instant instantOf(String text) {
+        try {
+            return text == null ? null : Instant.parse(text);
+        } catch (java.time.format.DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    /** The circle member {@code name} of a response body, or null unless centre and radius are all numbers. */
+    private static Circle circleOf(String body, String name) {
+        int at = body.indexOf("\"" + name + "\"");
+        if (at < 0) {
+            return null;
+        }
+        String rest = body.substring(at);
+        Double lat = number(rest, "latitude");
+        Double lon = number(rest, "longitude");
+        Double radius = number(rest, "radius");
+        return lat == null || lon == null || radius == null ? null : new Circle(lat, lon, radius);
+    }
+
+    private static Double number(String text, String member) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + member + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)").matcher(text);
+        return m.find() ? Double.valueOf(m.group(1)) : null;
     }
 
     // -------------------------------------------------------------- plumbing

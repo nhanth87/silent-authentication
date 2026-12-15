@@ -15,6 +15,8 @@ import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.CallForwardingReq;
 import et.restlink.sas.subscriber.dto.DeviceChangeReq;
+import et.restlink.sas.subscriber.dto.KycAgeReq;
+import et.restlink.sas.subscriber.dto.LocationReq;
 import et.restlink.sas.subscriber.dto.UeIdReq;
 
 import java.net.Inet4Address;
@@ -135,6 +137,43 @@ public final class ExposureRequestValidator {
     public static Optional<ProblemDetails> subscription(SubscriptionReq req) {
         Optional<ProblemDetails> af = afId(req.afId());
         return af.isPresent() ? af : msisdn(req.msisdn());
+    }
+
+    public static Optional<ProblemDetails> location(LocationReq req) {
+        Optional<ProblemDetails> af = afId(req.afId());
+        if (af.isPresent()) {
+            return af;
+        }
+        Optional<ProblemDetails> number = msisdn(req.msisdn());
+        if (number.isPresent()) {
+            return number;
+        }
+        if (req.maxAgeSeconds() != null && req.maxAgeSeconds() < 0) {
+            return bad("maxAgeSeconds must be >= 0", "maxAgeSeconds");
+        }
+        return Optional.empty();
+    }
+
+    public static Optional<ProblemDetails> kycAge(KycAgeReq req) {
+        Optional<ProblemDetails> af = afId(req.afId());
+        if (af.isPresent()) {
+            return af;
+        }
+        Optional<ProblemDetails> number = msisdn(req.msisdn());
+        if (number.isPresent()) {
+            return number;
+        }
+        if (req.ageThreshold() == null || req.ageThreshold() < 0 || req.ageThreshold() > 120) {
+            return bad("ageThreshold must be 0..120", "ageThreshold");
+        }
+        if (req.birthdate() != null) {
+            try {
+                java.time.LocalDate.parse(req.birthdate());
+            } catch (DateTimeParseException e) {
+                return bad("birthdate must be an ISO date", "birthdate");
+            }
+        }
+        return Optional.empty();
     }
 
     public static Optional<ProblemDetails> redeem(OperatorTokenRedeemReq req) {

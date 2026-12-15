@@ -1,0 +1,575 @@
+openapi: 3.0.3
+info:
+  title: Know Your Customer Age Verification
+  description: |
+
+    # Summary
+    This API provides the API Consumer with the ability to check if the contract holder of the subscription associated to the provided phone number is of the same age or older than a provided age, in order to provide age-restricted services, access to its age-restricted website etc..
+
+    # API functionality
+
+    The API defines one service endpoint:
+
+    - `POST /verify`
+
+      Takes the network subscription identifier (e.g. the mobile phone number for a mobile network subscriber) and checks if the age of the contract holder of the subscription is equal to or above the age threshold in the request.
+      Additionally, as optional function, provides:
+      - (1) if age check is done against some form of official identification (see note) (indicated by including verifiedStatus = true).
+      - (2) an overall score of how reliable the response is (in the identityMatchScore), which is derived from both information provided in the request and information that the Operator holds.
+      - (3) an indication of whether the subscription has any kind of content lock (contentLock).
+      - (4) an indication of whether the subscription has any kind of parental control activated (parentalControl).
+      Note: Depending on the country, a credit-check or other mechanism can be used instead of official identification for Age Verification. For details, please contact the API Provider.
+
+    ## Inputs
+
+    The endpoint request body is a JSON object with the following parameters:
+    - `phoneNumber`: The network subscription identifier (i.e. the phone number of the subscriber). [Required only when the use of a two-legged access token has been agreed between API Provider and API Consumer following CAMARA directives; otherwise, phoneNumber must not be included]
+    - `ageThreshold`: The age threshold from which the age of the contract holder must be compared. [Required]
+    - any of `idDocument`, `name`, `givenName`, `familyName`, `middleNames`, `familyNameAtBirth`, `birthdate`, `email`; additional information to be checked in order to confirm that the person identified is the contract holder of the subscription [Optional]
+    - `includeContentLock` and `includeParentalControl`: These two flags allow the API Consumer to request that the corresponding response properties `contentLock` and `parentalControl` should be returned. Its implementation is optional for the API Provider, so in such cases, these parameters will be ignored. [Optional]
+
+
+    ## Outputs
+
+    If successful, a JSON object is returned containing the following data:
+    - `ageCheck`: Indicate 'true' when the age of the contract holder is equal to or above the age threshold (age >= age threshold), and 'false' if not (age < age threshold).  Otherwise, 'not_available'.
+    - `verifiedStatus`: true if the information provided was checked against another form of official identification (See note above), otherwise false.
+    - `identityMatchScore`: The overall score of identity information available in the Operator, information either provided in the request body comparing it to the one that the network operator holds or directly using internal network operator's information. It is optional for the API Provider to return the Identity match score.
+    - `contentLock`: Indicates if the subscription associated with the phone number has any kind of content lock (i.e certain web content blocked).
+    - `parentalControl`: Indicates if the subscription associated with the phone number has any kind of parental control activated.
+
+    ## Note1
+    - `contentLock`: typically web content lock indicates that access to certain websites or online content by an end user is restricted by default to ensure safe browsing. In some markets, contentLock is associated directly with end-user age, blocking access when under the age threshold.
+    - `parentalControl`: a parental control indicates typically that the end user is a minor, and parents have set restrictions on their child's online activities, and on what services they can use.
+
+    ## Note2: When `ageCheck` cannot be performed and "not_available" is returned:
+    - `verifiedStatus` and `identityMatchScore` will not be returned, as these are supplemental attributes to `ageCheck` and are only applicable when an age evaluation is possible.
+    - `contentLock` and `parentalControl` may still be returned, as their evaluation is independent of `ageCheck`.
+
+    ## Note3: Relation between `ageCheck` and the optional identity attributes
+    - `ageCheck` always refers to the contract holder of the subscription identified by the phone number or the access token.
+    - The optional identity attributes in the request (`idDocument`, `name`, `givenName`, `familyName`, `middleNames`, `familyNameAtBirth`, `birthdate`, `email`) do not change the subject of `ageCheck`. A mismatch between these attributes and the information held by the API Provider is only reflected in `identityMatchScore` (when the API Provider returns it), and does not by itself lead to `not_available`.
+
+    ## Errors
+
+    - If the authentication access token is not valid, a `401 UNAUTHENTICATED` error is returned
+    - If the API call contains a formatting or any other syntax exception, a `400 INVALID_ARGUMENT` error is returned.
+    - If `ageThreshold` is outside the range allowed by the API Provider (the range defined in the schema, or the narrower range or set of values agreed during onboarding due to local regulations), a `400 OUT_OF_RANGE` error is returned.
+    - If the network subscription does not exist for the API Provider (e.g. the subscription identifier is not associated with any customer of the network operator), a `404 IDENTIFIER_NOT_FOUND` error is returned.
+    - If the network subscription exists but belongs to a segment or contract type that the service does not support (e.g. the service is only offered to certain types of subscriptions), a `422 SERVICE_NOT_APPLICABLE` error is returned.
+    - If the network subscription exists and can be processed, but the API Provider holds no age information for it or it is outside the API Provider's business scope (e.g. the API Provider only holds age information for subscriptions used by their contract holder), a `200` response with `ageCheck` set to `not_available` is returned.
+    - If the API consumer has a valid access token that does not have the required scope to perform this operation, then a `403 PERMISSION_DENIED` error is returned.
+
+    <!-- CAMARA:MANDATORY:additional-error-responses:BEGIN -->
+
+    # Additional CAMARA error responses
+
+    The list of error codes in this API specification is not exhaustive. Therefore the API specification MAY not document some non-mandatory error statuses as indicated in `CAMARA API Design Guide`.
+
+    Please refer to the `CAMARA_common.yaml` of the Commonalities Release associated to this API version for a complete list of error responses. The applicable Commonalities Release can be identified from the `x-camara-commonalities` field, the changelog and the metadata of the released API version.
+
+    As a specific rule, error `501 - NOT_IMPLEMENTED` can be only a possible error response if it is explicitly documented in the API.
+    <!-- CAMARA:MANDATORY:additional-error-responses:END -->
+
+    # Identifying the phone number from the access token
+
+    This API requires the API consumer to identify a phone number as the subject of the API as follows:
+    - When the API is invoked using a two-legged access token, the subject will be identified from the optional `phoneNumber` field, which therefore MUST be provided.
+    - When a three-legged access token is used however, this optional identifier MUST NOT be provided, as the subject will be uniquely identified from the access token.
+
+    This approach simplifies API usage for API consumers using a three-legged access token to invoke the API by relying on the information that is associated with the access token and was identified during the authentication process.
+
+    ## Error handling:
+
+    - If the subject cannot be identified from the access token and the optional `phoneNumber` field is not included in the request, then the server will return an error with the `422 MISSING_IDENTIFIER` error code.
+
+    - If the subject can be identified from the access token and the optional `phoneNumber` field is also included in the request, then the server will return an error with the `422 UNNECESSARY_IDENTIFIER` error code. This will be the case even if the same phone number is identified by these two methods, as the server is unable to make this comparison.
+
+    <!-- CAMARA:MANDATORY:authorization-and-authentication:BEGIN -->
+
+    # Authorization and authentication
+
+    The "Camara Security and Interoperability Profile" provides details of how an API consumer requests an access token. Please refer to Identity and Consent Management (https://github.com/camaraproject/IdentityAndConsentManagement/) for the released version of the profile.
+
+    The specific authorization flows to be used will be agreed upon during the onboarding process, happening between the API consumer and the API provider, taking into account the declared purpose for accessing the API, whilst also being subject to the prevailing legal framework dictated by local legislation.
+
+    In cases where personal data is processed by the API and users can exercise their rights through mechanisms such as opt-in and/or opt-out, the use of three-legged access tokens is mandatory. This ensures that the API remains in compliance with privacy regulations, upholding the principles of transparency and user-centric privacy-by-design.
+    <!-- CAMARA:MANDATORY:authorization-and-authentication:END -->
+
+    <!-- CAMARA:MANDATORY:request-body-strictness:BEGIN -->
+
+    # Request body strictness
+
+    This API rejects requests with JSON request bodies that contain properties not declared in this specification, at any nesting level. Unknown properties result in a `400 INVALID_ARGUMENT` response.
+    <!-- CAMARA:MANDATORY:request-body-strictness:END -->
+  version: 0.3.0
+  x-camara-commonalities: 0.9.0
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+servers:
+  - url: '{apiRoot}/kyc-age-verification/v0.3'
+    variables:
+      apiRoot:
+        default: http://localhost:9091
+        description: API root, defined by the service provider, e.g. `api.example.com` or `api.example.com/somepath`
+tags:
+  - name: Age Verification
+    description: Operations to verify the age of a user.
+externalDocs:
+  description: Product documentation at CAMARA
+  url: https://github.com/camaraproject/KnowYourCustomerAgeVerification
+paths:
+  /verify:
+    post:
+      tags:
+        - Age Verification
+      summary: Verify Age Threshold
+      description: |
+        Verify that the age of the contract holder of the subscription associated with a phone number is equal to or greater than the specified age threshold value.
+
+        As it is possible that the person holding the contract and the end-user of the subscription may not be the same, the endpoint also admits a list of optional properties to be included in the request to improve the identification. The response may optionally include the `identityMatchScore` property with a value that indicates how certain it is that the information returned relates to the person that the API Client is requesting. To increase the reliability of the information returned, the API Provider may include in the response the `verifiedStatus` property, indicating whether the identity information in its possession has been verified against an identification document legally accepted as an age verification document (Note). Note: Depending on the country, credit-check or other mechanism can be used instead of official identification for Age Verification. For details, please contact API Provider.
+
+        If the API Client indicates request properties `includeContentLock` or `includeParentalControl` with value `true` and the API Provider implements this functionality, then the response will also include `contentLock` and `parentalControl` properties to indicate if the subscription has any kind of content filtering enabled. On the other hand, if the request properties are not included or the API Client specifies value `false`, then the response properties will not be returned. If the API Provider doesn't implement this functionality, request properties will be ignored and response properties won't be returned in any case.
+      operationId: verifyAge
+      security:
+        - openId:
+            - kyc-age-verification:verify
+      parameters:
+        - $ref: '#/components/parameters/x-correlator'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyRequestBody'
+            examples:
+              Two-Legged Access Token Example:
+                value:
+                  ageThreshold: 18
+                  phoneNumber: '+34629255833'
+                  idDocument: 66666666q
+                  name: Federica Sanchez Arjona
+                  givenName: Federica
+                  familyName: Sanchez Arjona
+                  middleNames: Sanchez
+                  familyNameAtBirth: Sanchez Arjona
+                  birthdate: '1978-08-22'
+                  email: federicaSanchez.Arjona@example.com
+                  includeContentLock: true
+                  includeParentalControl: true
+              Three-Legged Access Token Example:
+                value:
+                  ageThreshold: 18
+                  idDocument: 66666666q
+                  name: Federica Sanchez Arjona
+                  givenName: Federica
+                  familyName: Sanchez Arjona
+                  middleNames: Sanchez
+                  familyNameAtBirth: Sanchez Arjona
+                  birthdate: '1978-08-22'
+                  email: federicaSanchez.Arjona@example.com
+                  includeContentLock: true
+                  includeParentalControl: true
+      responses:
+        '200':
+          description: OK
+          headers:
+            x-correlator:
+              $ref: '#/components/headers/x-correlator'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResponseBody'
+              examples:
+                KYC_200Example:
+                  value:
+                    ageCheck: 'true'
+                    verifiedStatus: true
+                    identityMatchScore: 90
+                    contentLock: 'false'
+                    parentalControl: 'true'
+        '400':
+          $ref: '#/components/responses/BadRequestWithRange400'
+        '401':
+          $ref: '#/components/responses/Unauthenticated401'
+        '403':
+          $ref: '#/components/responses/PermissionDenied403'
+        '404':
+          $ref: '#/components/responses/IdentifierNotFound404'
+        '422':
+          $ref: '#/components/responses/PhoneNumberIdentifier422'
+        '429':
+          $ref: '#/components/responses/TooManyRequests429'
+components:
+  securitySchemes:
+    openId:
+      type: openIdConnect
+      openIdConnectUrl: https://example.com/.well-known/openid-configuration
+      description: OpenID Connect authentication via discovery metadata.
+  schemas:
+    VerifyRequestBody:
+      type: object
+      description: Request to verify the age threshold provided.
+      required:
+        - ageThreshold
+      properties:
+        ageThreshold:
+          $ref: '#/components/schemas/AgeThreshold'
+        phoneNumber:
+          $ref: '#/components/schemas/PhoneNumber'
+        idDocument:
+          $ref: '#/components/schemas/IdDocument'
+        name:
+          $ref: '#/components/schemas/Name'
+        givenName:
+          $ref: '#/components/schemas/GivenName'
+        familyName:
+          $ref: '#/components/schemas/FamilyName'
+        middleNames:
+          $ref: '#/components/schemas/MiddleNames'
+        familyNameAtBirth:
+          $ref: '#/components/schemas/FamilyNameAtBirth'
+        birthdate:
+          $ref: '#/components/schemas/Birthdate'
+        email:
+          $ref: '#/components/schemas/Email'
+        includeContentLock:
+          $ref: '#/components/schemas/IncludeContentLock'
+        includeParentalControl:
+          $ref: '#/components/schemas/IncludeParentalControl'
+    AgeThreshold:
+      type: integer
+      format: int32
+      minimum: 0
+      maximum: 120
+      description: The age to be verified. The indicated range is a global definition of maximum and minimum values allowed to be requested. It is important to note that this range might be more restrictive in some implementations due to local regulations of a country i.e. A country does not allow to request for an age under 18. This limitation must be informed during the onboarding process. If the requested value is outside the range allowed by the API Provider, either the schema range or the narrower range or set of values agreed during onboarding, the request is rejected with a `400 OUT_OF_RANGE` error.
+    IdDocument:
+      type: string
+      maxLength: 50
+      description: Id number associated to the official identity document in the country. It may contain alphanumeric characters.
+    Name:
+      type: string
+      maxLength: 256
+      description: Complete name of the customer, usually composed of first/given name and last/family/sur- name in a country.  Depending on the country, the order of first/give name and last/family/sur- name varies, and middle name could be included.  It can use givenName, middleNames, familyName and/or familyNameAtBirth. For example, in ESP, name+familyName; in NLD, it can be name+middleNames+familyName or name+middleNames+familyNameAtBirth, etc.
+    GivenName:
+      type: string
+      maxLength: 100
+      description: First/given name or compound first/given name of the customer.
+    FamilyName:
+      type: string
+      maxLength: 150
+      description: Last name, family name, or surname of the customer.
+    MiddleNames:
+      type: string
+      maxLength: 100
+      description: Middle name/s of the customer.
+    FamilyNameAtBirth:
+      type: string
+      maxLength: 150
+      description: Last/family/sur- name at birth of the customer.
+    Birthdate:
+      type: string
+      format: date
+      maxLength: 10
+      description: The birthdate of the customer, in RFC 3339 / ISO 8601 calendar date format (YYYY-MM-DD).
+    Email:
+      type: string
+      format: email
+      maxLength: 254
+      description: Email address of the customer in the RFC specified format (local-part@domain).
+    IncludeContentLock:
+      type: boolean
+      default: false
+      description: If this parameter is included in the request with value `true`, the response property `contentLock` will be returned. If it is not included or its value is `false`, the response property will not be returned.
+    IncludeParentalControl:
+      type: boolean
+      default: false
+      description: If this parameter is included in the request with value `true`, the response property `parentalControl` will be returned. If it is not included or its value is `false`, the response property will not be returned.
+    VerifyResponseBody:
+      type: object
+      description: Response to an age verification request
+      required:
+        - ageCheck
+      properties:
+        ageCheck:
+          $ref: '#/components/schemas/AgeCheck'
+        verifiedStatus:
+          $ref: '#/components/schemas/VerifiedStatus'
+        identityMatchScore:
+          $ref: '#/components/schemas/IdentityMatchScore'
+        contentLock:
+          $ref: '#/components/schemas/ContentLock'
+        parentalControl:
+          $ref: '#/components/schemas/ParentalControl'
+    AgeCheck:
+      type: string
+      maxLength: 15
+      description: Indicate `"true"` when the age of the contract holder is the same age or older than the age threshold (age >= age threshold), and `"false"` if not (age < age threshold). If the API Provider doesn't have enough information to perform the validation, a `not_available` can be returned.
+      enum:
+        - 'true'
+        - 'false'
+        - not_available
+    VerifiedStatus:
+      type: boolean
+      description: |
+        Indicate `true` if the information provided has been compared against information based on an identification document legally accepted as an age verification document (Note), otherwise indicate `false`.  Note: Depending on the country, credit-check or other mechanism can be used instead of official identification for Age Verification. For details, please contact API Provider.
+    IdentityMatchScore:
+      type: integer
+      format: int32
+      minimum: 0
+      maximum: 100
+      description: The overall score of identity information available in the API Provider, information either provided in the request body comparing it to the one that the API Provider holds or directly using internal API Provider's information. It is optional for the API Provider to return the Identity match score.
+    ContentLock:
+      type: string
+      maxLength: 13
+      description: Indicate `"true"` if the subscription associated with the phone number has any kind of content lock (i.e certain web content blocked) and `"false"` if not. If the information is not available the value `not_available` can be returned.
+      enum:
+        - 'true'
+        - 'false'
+        - not_available
+    ParentalControl:
+      type: string
+      maxLength: 13
+      description: Indicate `"true"` if the subscription associated with the phone number has any kind of parental control activated and `"false"` if not. If the information is not available the value `not_available` can be returned.
+      enum:
+        - 'true'
+        - 'false'
+        - not_available
+    XCorrelator:
+      type: string
+      description: Correlator string, UUID format recommended but any string matching the pattern can be used
+      pattern: ^[a-zA-Z0-9-_:;.\/<>{}]{0,256}$
+      maxLength: 256
+      example: b4333c46-49c0-4f62-80d7-f0ef930f1c46
+    PhoneNumber:
+      description: A public identifier addressing a telephone subscription. In mobile networks it corresponds to the MSISDN (Mobile Station International Subscriber Directory Number). In order to be globally unique it has to be formatted in international format, according to E.164 standard, prefixed with '+'.
+      type: string
+      pattern: ^\+[1-9][0-9]{4,14}$
+      maxLength: 16
+      example: '+123456789'
+    ErrorInfo:
+      type: object
+      description: A structured error response providing details about a failed request, including the HTTP status code, an error code, and a human-readable message
+      required:
+        - status
+        - code
+        - message
+      properties:
+        status:
+          type: integer
+          format: int32
+          minimum: 100
+          maximum: 599
+          description: HTTP response status code
+        code:
+          type: string
+          maxLength: 96
+          description: A human-readable code to describe the error
+        message:
+          type: string
+          maxLength: 512
+          description: A human-readable description of what the event represents
+  parameters:
+    x-correlator:
+      name: x-correlator
+      in: header
+      description: Correlation id for the different services
+      schema:
+        $ref: '#/components/schemas/XCorrelator'
+  headers:
+    x-correlator:
+      description: Correlation id for the different services
+      schema:
+        $ref: '#/components/schemas/XCorrelator'
+  examples:
+    GENERIC_400_INVALID_ARGUMENT:
+      description: Invalid Argument. Generic Syntax Exception
+      value:
+        status: 400
+        code: INVALID_ARGUMENT
+        message: Client specified an invalid argument, request body or query param.
+    GENERIC_400_OUT_OF_RANGE:
+      description: Out of Range. Specific Syntax Exception used when a given field has a pre-defined range or a invalid filter criteria combination is requested
+      value:
+        status: 400
+        code: OUT_OF_RANGE
+        message: Client specified an invalid range.
+    GENERIC_401_UNAUTHENTICATED:
+      description: Request cannot be authenticated and a new authentication is required
+      value:
+        status: 401
+        code: UNAUTHENTICATED
+        message: Request not authenticated due to missing, invalid, or expired credentials. A new authentication is required.
+    GENERIC_403_PERMISSION_DENIED:
+      description: Permission denied. OAuth2 token access does not have the required scope or when the user fails operational security
+      value:
+        status: 403
+        code: PERMISSION_DENIED
+        message: Client does not have sufficient permissions to perform this action.
+    GENERIC_404_IDENTIFIER_NOT_FOUND:
+      description: The identifier cannot be matched to a device or phone number
+      value:
+        status: 404
+        code: IDENTIFIER_NOT_FOUND
+        message: The identifier is not found.
+    GENERIC_422_SERVICE_NOT_APPLICABLE:
+      description: Service not applicable for the provided identifier
+      value:
+        status: 422
+        code: SERVICE_NOT_APPLICABLE
+        message: The service is not available for the provided identifier.
+    GENERIC_422_MISSING_IDENTIFIER_PHONE_NUMBER:
+      description: The phone number is not included in the request and cannot be derived from the access token
+      value:
+        status: 422
+        code: MISSING_IDENTIFIER
+        message: The phone number cannot be identified.
+    GENERIC_422_UNNECESSARY_IDENTIFIER_PHONE_NUMBER:
+      description: An explicit phone number is provided when the phone number has already been identified from the access token
+      value:
+        status: 422
+        code: UNNECESSARY_IDENTIFIER
+        message: The phone number is already identified by the access token.
+    GENERIC_429_TOO_MANY_REQUESTS:
+      description: Access to the API has been temporarily blocked due to rate or spike arrest limits being reached
+      value:
+        status: 429
+        code: TOO_MANY_REQUESTS
+        message: Rate limit reached.
+  responses:
+    BadRequestWithRange400:
+      description: Bad Request
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 400
+                  code:
+                    enum:
+                      - INVALID_ARGUMENT
+                      - OUT_OF_RANGE
+          examples:
+            GENERIC_400_INVALID_ARGUMENT:
+              $ref: '#/components/examples/GENERIC_400_INVALID_ARGUMENT'
+            GENERIC_400_OUT_OF_RANGE:
+              $ref: '#/components/examples/GENERIC_400_OUT_OF_RANGE'
+    Unauthenticated401:
+      description: Unauthorized
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 401
+                  code:
+                    enum:
+                      - UNAUTHENTICATED
+          examples:
+            GENERIC_401_UNAUTHENTICATED:
+              $ref: '#/components/examples/GENERIC_401_UNAUTHENTICATED'
+    PermissionDenied403:
+      description: Forbidden
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 403
+                  code:
+                    enum:
+                      - PERMISSION_DENIED
+          examples:
+            GENERIC_403_PERMISSION_DENIED:
+              $ref: '#/components/examples/GENERIC_403_PERMISSION_DENIED'
+    IdentifierNotFound404:
+      description: Not found
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 404
+                  code:
+                    enum:
+                      - IDENTIFIER_NOT_FOUND
+          examples:
+            GENERIC_404_IDENTIFIER_NOT_FOUND:
+              $ref: '#/components/examples/GENERIC_404_IDENTIFIER_NOT_FOUND'
+    PhoneNumberIdentifier422:
+      description: Unprocessable Content
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 422
+                  code:
+                    enum:
+                      - SERVICE_NOT_APPLICABLE
+                      - MISSING_IDENTIFIER
+                      - UNNECESSARY_IDENTIFIER
+          examples:
+            GENERIC_422_SERVICE_NOT_APPLICABLE:
+              $ref: '#/components/examples/GENERIC_422_SERVICE_NOT_APPLICABLE'
+            GENERIC_422_MISSING_IDENTIFIER_PHONE_NUMBER:
+              $ref: '#/components/examples/GENERIC_422_MISSING_IDENTIFIER_PHONE_NUMBER'
+            GENERIC_422_UNNECESSARY_IDENTIFIER_PHONE_NUMBER:
+              $ref: '#/components/examples/GENERIC_422_UNNECESSARY_IDENTIFIER_PHONE_NUMBER'
+    TooManyRequests429:
+      description: Too Many Requests
+      headers:
+        x-correlator:
+          $ref: '#/components/headers/x-correlator'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorInfo'
+              - type: object
+                properties:
+                  status:
+                    enum:
+                      - 429
+                  code:
+                    enum:
+                      - TOO_MANY_REQUESTS
+          examples:
+            GENERIC_429_TOO_MANY_REQUESTS:
+              $ref: '#/components/examples/GENERIC_429_TOO_MANY_REQUESTS'

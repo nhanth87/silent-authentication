@@ -10,7 +10,10 @@ package et.restlink.sas.oauth;
 import et.restlink.sas.security.TokenValidator;
 import et.restlink.sas.signals.CallForwardingSignalResource;
 import et.restlink.sas.signals.DeviceSwapResource;
+import et.restlink.sas.signals.KycAgeVerificationResource;
 import et.restlink.sas.signals.KycTenureResource;
+import et.restlink.sas.signals.LocationRetrievalResource;
+import et.restlink.sas.signals.LocationVerificationResource;
 import et.restlink.sas.signals.NumberRecyclingResource;
 
 import java.util.Collections;
@@ -35,7 +38,10 @@ public final class OAuthScopePolicy {
             CallForwardingSignalResource.SCOPE_UNCONDITIONAL_CHECK,
             CallForwardingSignalResource.SCOPE_FORWARDINGS_RETRIEVE,
             NumberRecyclingResource.SCOPE_CHECK,
-            KycTenureResource.SCOPE_CHECK_TENURE);
+            KycTenureResource.SCOPE_CHECK_TENURE,
+            LocationRetrievalResource.SCOPE_READ,
+            LocationVerificationResource.SCOPE_VERIFY,
+            KycAgeVerificationResource.SCOPE_VERIFY);
 
     private OAuthScopePolicy() {
     }

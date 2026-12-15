@@ -131,6 +131,15 @@ class ExposureContractTest {
                 Map.entry("SubscriptionReq", new SubscriptionReq("sas-camara", "251911111111")),
                 Map.entry("SubscriptionInfo", new SubscriptionInfo("251911111111", "2024-01-15",
                         "2025-03-01", "PAYM", "2023-01-01", "2026-10-01T06:00:00.390Z", "LAB_SUBSCRIBER")),
+                Map.entry("LocationReq", new et.restlink.sas.subscriber.dto.LocationReq("sas-camara",
+                        "251911111111", 60)),
+                Map.entry("LocationAreaInfo", new et.restlink.sas.subscriber.dto.LocationAreaInfo(
+                        "251911111111", 9.03, 38.74, 800, "2026-10-01T05:58:00Z", "2026-10-01T06:00:00Z",
+                        "LAB_CELL_SITES")),
+                Map.entry("KycAgeReq", new et.restlink.sas.subscriber.dto.KycAgeReq("sas-camara",
+                        "251911111111", 18, null, null, "Abebe", null, null, null, "1990-05-01", null, true, null)),
+                Map.entry("KycAgeInfo", new et.restlink.sas.subscriber.dto.KycAgeInfo("true", true, 100,
+                        "false", null, "2026-10-01T06:00:00Z", "LAB_KYC")),
                 Map.entry("OperatorTokenRedeemReq", new OperatorTokenRedeemReq("sas-camara",
                         "eyJlcGsiOnsia3R5IjoiRUMiLCJjcnYi", "bank-a-backend")),
                 Map.entry("SubscriberVerificationResult", new SubscriberVerificationResult(
@@ -282,13 +291,15 @@ class ExposureContractTest {
         openapi.get("paths").fieldNames().forEachRemaining(paths::add);
         assertEquals(new TreeSet<>(List.of(ExposureApi.UE_ID_PATH, ExposureApi.MONITORING_PATH,
                 ExposureApi.SIM_CHANGE_PATH, ExposureApi.DEVICE_CHANGE_PATH, ExposureApi.CALL_FORWARDING_PATH,
-                ExposureApi.SUBSCRIPTION_PATH, ExposureApi.REDEEM_PATH)), paths);
+                ExposureApi.SUBSCRIPTION_PATH, ExposureApi.LOCATION_PATH, ExposureApi.KYC_AGE_PATH,
+                ExposureApi.REDEEM_PATH)), paths);
         Set<String> scopes = new TreeSet<>();
         openapi.at("/components/securitySchemes/oAuth2ClientCredentials/flows/clientCredentials/scopes")
                 .fieldNames().forEachRemaining(scopes::add);
         assertEquals(new TreeSet<>(List.of(ExposureApi.SCOPE_UE_ID, ExposureApi.SCOPE_MONITORING,
                 ExposureApi.SCOPE_SIM_CHANGE, ExposureApi.SCOPE_DEVICE_CHANGE, ExposureApi.SCOPE_CALL_FORWARDING,
-                ExposureApi.SCOPE_SUBSCRIPTION, ExposureApi.SCOPE_OPERATOR_TOKEN)), scopes);
+                ExposureApi.SCOPE_SUBSCRIPTION, ExposureApi.SCOPE_LOCATION, ExposureApi.SCOPE_KYC_AGE,
+                ExposureApi.SCOPE_OPERATOR_TOKEN)), scopes);
         assertTrue(openapi.at("/servers/0/url").asText().endsWith(ExposureApi.BASE_PATH));
     }
 

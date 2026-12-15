@@ -73,6 +73,14 @@ bank's client for the `client_credentials` grant and these scopes:
 | `call-forwarding-signal:forwardings:retrieve` | `callForwardings` |
 | `number-recycling:check` | `numberRecycled` |
 | `kyc-tenure:check-tenure` | `kycTenure` |
+| `location-retrieval:read` | `locationRetrieve(token, phoneNumber, maxAgeSeconds)` → `DeviceLocation` (time + circle) |
+| `location-verification:verify` | `locationVerify(token, phoneNumber, circle, maxAgeSeconds)` → `TRUE`, `FALSE` or `PARTIAL` (+ `matchRate`) |
+| `kyc-age-verification:verify` | `kycAgeVerify(token, phoneNumber, ageThreshold, identity, includeContentLock, includeParentalControl)` → `AgeCheck` |
+
+`AgeCheck.ofAge()` is true only for an explicit `"true"`; `"not_available"` is not "false" and is
+not "of age" either, so a bank that needs an answer sends the customer to document upload. A 422
+(`…UNABLE_TO_LOCATE`, location older than `maxAge`) or 404 is an `NvApiException`, never a
+verdict.
 
 At login, after Number Verification answered `true`:
 

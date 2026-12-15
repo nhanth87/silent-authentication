@@ -88,6 +88,9 @@ public final class SimState {
     private final Map<String, AkaAuthCentre> aucByImsi = new LinkedHashMap<>();
     /** The handset each number is in, as the VLR would report it (IMEI or IMEISV digits). */
     private final Map<String, String> imeiByMsisdn = new LinkedHashMap<>();
+    private final Map<String, Integer> cellByMsisdn = new LinkedHashMap<>();
+    /** The serving cell id until a test moves the subscriber (LAC 100, PLMN 636-01). */
+    public static final int DEFAULT_CELL_ID = 1001;
     /** Active forwarding services per number, by SS-Code (TS 29.002 MAP-SS-Code). */
     private final Map<String, java.util.Set<Integer>> forwardingByMsisdn = new LinkedHashMap<>();
 
@@ -186,6 +189,19 @@ public final class SimState {
             throw new IllegalArgumentException("imei must be 15 (IMEI) or 16 (IMEISV) digits");
         }
         imeiByMsisdn.put(digits(msisdn), imei);
+    }
+
+    /** The cell the number is served by now. */
+    public synchronized int cellId(String msisdn) {
+        return cellByMsisdn.getOrDefault(digits(msisdn), DEFAULT_CELL_ID);
+    }
+
+    /** Moves the subscriber to another cell (the ATI answer reports it as the CGI). */
+    public synchronized void setCellId(String msisdn, int cellId) {
+        if (cellId < 0 || cellId > 0xFFFF) {
+            throw new IllegalArgumentException("cell must be 0..65535");
+        }
+        cellByMsisdn.put(digits(msisdn), cellId);
     }
 
     /** Whether the forwarding service {@code ssCode} is active for the number. */

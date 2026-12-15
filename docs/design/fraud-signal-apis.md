@@ -22,6 +22,9 @@ Every path is also served under the `/camara` API root (`/camara/device-swap/v1/
 | | `POST /call-forwarding-signal/v0.5/retrieve-forwardings` | `call-forwarding-signal:forwardings:retrieve` | `["unconditional","conditional_busy",…]` or `["inactive"]` |
 | Number Recycling 0.3.0 (r3.3) | `POST /number-recycling/v0.3/check {specifiedDate}` | `number-recycling:check` | `{"phoneNumberRecycled":bool}` |
 | KYC Tenure 0.3.0 (r3.4) | `POST /kyc-tenure/v0.3/check-tenure {tenureDate}` | `kyc-tenure:check-tenure` | `{"tenureDateCheck":bool,"contractType"?}` |
+| Device Location Retrieval 1.0.0 (DeviceLocation r4.3) | `POST /location-retrieval/v1/retrieve {device?,maxAge?,maxSurface?}` | `location-retrieval:read` | `{"lastLocationTime","area":{CIRCLE},"device"?}` |
+| Device Location Verification 3.1.0 (r4.3) | `POST /location-verification/v3/verify {device?,area,maxAge?}` | `location-verification:verify` | `{"verificationResult":"TRUE"\|"FALSE"\|"PARTIAL","lastLocationTime","matchRate"?}` |
+| KYC Age Verification 0.3.0 (r2.3) | `POST /kyc-age-verification/v0.3/verify {ageThreshold,…}` | `kyc-age-verification:verify` | `{"ageCheck":"true"\|"false"\|"not_available","verifiedStatus"?,"identityMatchScore"?,"contentLock"?,"parentalControl"?}` |
 
 Common rules, the same as SIM Swap:
 
@@ -88,6 +91,35 @@ reset by porting), `numberAssignedSince` (the day the current holder got the num
 operator BSS adapter exists: both APIs answer `404`. The lab uses the lab subscriber table
 (`SAS_ECS_LAB_SUBSCRIBERS_JSON`, field `subscription`).
 
+### Location and KYC age
+
+- **Location** (exposure 1.3.0, `POST /location/retrieve`): one MAP ATI to the own HLR asks for the
+  location; the CGI of the answer (MCC, MNC, LAC, cell id) is looked up in the operator's
+  cell-site table and becomes a circle (centre, radius). The cell identity never leaves sas-ecs;
+  only the circle crosses the exposure hop (this revises ADR R8: R8 kept coordinates out
+  entirely). Source `sas.ecs.location.source`: `lab` (`sas.ecs.lab.location-json`) or `none`,
+  the production default until an operator cell-site database exists, which answers no
+  evidence. The gateway turns no evidence into `422 …UNABLE_TO_LOCATE`, never into an area.
+- **maxAge** is checked on the gateway against `lastLocationTime`, which is the ATI answer's
+  `ageOfLocationInformation` before now; ATI cannot force a fresh paging, so `maxAge=0` is met
+  only when the network reports the location as just updated, else
+  `422 …UNABLE_TO_FULFILL_MAX_AGE`. **maxSurface** compares the circle's area with the limit
+  (`422 …UNABLE_TO_FULFILL_MAX_SURFACE`).
+- **Verification** compares the requested circle R with the network circle N on a local plane:
+  N inside R is `TRUE`, no overlap `FALSE`, otherwise `PARTIAL` with
+  `matchRate = (R ∩ N) / N`, clamped to 1..99.
+- **Devices.** Only `device.phoneNumber` is supported (`422 UNSUPPORTED_IDENTIFIER` for an IP or
+  network access identifier). A 3-legged token names the subject; a `device` on top of it is
+  `422 UNNECESSARY_IDENTIFIER`.
+- **KYC age** (`POST /kyc-age/verify`): sas-ecs compares what the request carries with the
+  operator's KYC record (`sas.ecs.kyc.source`: `lab` via `sas.ecs.lab.kyc-json`, or `none`, the
+  production default until an operator KYC adapter exists). `ageCheck` is about the contract
+  holder only; a mismatch of the supplied attributes lowers `identityMatchScore` (share of
+  supplied attributes equal to the record, accent- and case-insensitive) and nothing else. No
+  birthdate on record is `not_available`, and then no `verifiedStatus` and no score. An unknown
+  number is `404`. `ageThreshold` outside 0–120 is `400 OUT_OF_RANGE`. No attribute is logged.
+- Lab sources are refused under the prod profile (preflight PRO-39 and a boot check).
+
 ## 3. The OTP send gate
 
 `POST /one-time-password-sms/v1/send-code` asks the SIM-change evidence before texting a code.
@@ -131,4 +163,8 @@ at onboarding; unconditional forwarding before any voice or SMS code.
   scripts/android-demo-e2e.sh`, scenarios E (same SIM in another handset → the demo bank holds
   the login, `risk:device_swapped`) and F (CFU on → `risk:device_swapped,call_forwarding`).
 
-Not proven: a real HLR's ATI screening and IMEI reporting, a real SIM-records or BSS source.
+- `scripts/fraud-signals-smoke.sh`: all of the above, over the wire, including the location
+  circle for the HLR simulator's serving cell, a subscriber moved to another cell, a cell with no
+  site record, and the KYC age answers (42 checks).
+
+Not proven: a real operator cell-site database and KYC source; a real HLR's ATI screening and IMEI reporting, a real SIM-records or BSS source.

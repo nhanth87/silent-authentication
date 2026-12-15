@@ -746,14 +746,20 @@ def ecs_checks(p: Profile) -> Report:
     # the name with every non-alphanumeric character as "_", as is and upper-cased, also
     # with the profile prefix), so both places are checked. The value is never printed:
     # it holds phone numbers.
-    lab_table_key = "sas.ecs.lab.subscribers-json"
-    env_name = re.sub(r"[^A-Za-z0-9]", "_", lab_table_key).upper()
     found = []
-    if p.raw(lab_table_key).strip() or p.get(lab_table_key).strip():
-        found.append(f"{lab_table_key} is set in a properties file")
-    for name, value in sorted(p.env.items()):
-        if name.upper() in (env_name, "_PROD_" + env_name) and (value or "").strip():
-            found.append(f"{name} is set in the environment (len={len(value)})")
+    # The location and KYC tables are the same kind of fixture (invented coordinates, invented
+    # people); their sources must not be "lab" either.
+    for lab_table_key in ("sas.ecs.lab.subscribers-json", "sas.ecs.lab.location-json",
+                          "sas.ecs.lab.kyc-json"):
+        env_name = re.sub(r"[^A-Za-z0-9]", "_", lab_table_key).upper()
+        if p.raw(lab_table_key).strip() or p.get(lab_table_key).strip():
+            found.append(f"{lab_table_key} is set in a properties file")
+        for name, value in sorted(p.env.items()):
+            if name.upper() in (env_name, "_PROD_" + env_name) and (value or "").strip():
+                found.append(f"{name} is set in the environment (len={len(value)})")
+    for source_key in ("sas.ecs.location.source", "sas.ecs.kyc.source"):
+        if (p.get(source_key) or "none").strip().lower() != "none":
+            found.append(f"{source_key}={p.get(source_key)!r}: a lab source")
     r.add("PRO-39", "no lab subscriber table", not found,
           "; ".join(found) + ": invented subscribers for the in-memory lab backends — a test "
           "fixture; unset it" if found else "no lab subscriber table configured")
@@ -1126,6 +1132,12 @@ MUTATIONS: dict[str, list[tuple[str, dict, set[str]]]] = {
          {"sas.ecs.lab.subscribers-json": '[{"msisdn":"+251900000900","hasSim":false}]'}, {"PRO-39"}),
         ("lab subscriber table in the environment",
          {"SAS_ECS_LAB_SUBSCRIBERS_JSON": '[{"msisdn":"+251900000900","hasSim":false}]'}, {"PRO-39"}),
+        ("lab location table in a properties file",
+         {"sas.ecs.lab.location-json": '{"cells":[]}'}, {"PRO-39"}),
+        ("lab KYC table in the environment",
+         {"SAS_ECS_LAB_KYC_JSON": '[{"msisdn":"+251900000900"}]'}, {"PRO-39"}),
+        ("lab location source", {"sas.ecs.location.source": "lab"}, {"PRO-39"}),
+        ("lab KYC source", {"sas.ecs.kyc.source": "lab"}, {"PRO-39"}),
         ("former ts43 shape on in a properties file",
          {"sas.ecs.ts43.legacy-shape-enabled": "true"}, {"PRO-40"}),
         ("former ts43 shape on in the environment",

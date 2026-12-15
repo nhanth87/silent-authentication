@@ -9,7 +9,11 @@ package et.restlink.sas.camara;
 import et.restlink.sas.signals.CallForwardingSignalResource;
 import et.restlink.sas.signals.DeviceSwapRequests;
 import et.restlink.sas.signals.DeviceSwapResource;
+import et.restlink.sas.signals.KycAgeVerificationResource;
 import et.restlink.sas.signals.KycTenureResource;
+import et.restlink.sas.signals.LocationRequests;
+import et.restlink.sas.signals.LocationRetrievalResource;
+import et.restlink.sas.signals.LocationVerificationResource;
 import et.restlink.sas.signals.NumberRecyclingResource;
 
 import jakarta.inject.Inject;
@@ -125,6 +129,66 @@ public final class CamaraSignalResources {
         public Response checkTenure(KycTenureResource.Request body, @HeaderParam("x-correlator") String c,
                                     @HeaderParam("Authorization") String a) {
             return delegate.checkTenure(body, c, a);
+        }
+    }
+
+    @Singleton
+    @Path("/camara/location-retrieval/v1")
+    public static class LocationRetrieval {
+        private final LocationRetrievalResource delegate;
+
+        @Inject
+        public LocationRetrieval(LocationRetrievalResource delegate) {
+            this.delegate = delegate;
+        }
+
+        @POST
+        @Path("/retrieve")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.APPLICATION_JSON)
+        public Response retrieve(LocationRequests.RetrieveRequest body, @HeaderParam("x-correlator") String c,
+                                 @HeaderParam("Authorization") String a) {
+            return delegate.retrieve(body, c, a);
+        }
+    }
+
+    @Singleton
+    @Path("/camara/location-verification/v3")
+    public static class LocationVerification {
+        private final LocationVerificationResource delegate;
+
+        @Inject
+        public LocationVerification(LocationVerificationResource delegate) {
+            this.delegate = delegate;
+        }
+
+        @POST
+        @Path("/verify")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.APPLICATION_JSON)
+        public Response verify(LocationRequests.VerifyRequest body, @HeaderParam("x-correlator") String c,
+                               @HeaderParam("Authorization") String a) {
+            return delegate.verify(body, c, a);
+        }
+    }
+
+    @Singleton
+    @Path("/camara/kyc-age-verification/v0.3")
+    public static class KycAgeVerification {
+        private final KycAgeVerificationResource delegate;
+
+        @Inject
+        public KycAgeVerification(KycAgeVerificationResource delegate) {
+            this.delegate = delegate;
+        }
+
+        @POST
+        @Path("/verify")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.APPLICATION_JSON)
+        public Response verify(KycAgeVerificationResource.Request body, @HeaderParam("x-correlator") String c,
+                               @HeaderParam("Authorization") String a) {
+            return delegate.verify(body, c, a);
         }
     }
 }

@@ -19,6 +19,8 @@ import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.ProblemDetails;
 import et.restlink.sas.subscriber.dto.CallForwardingReq;
 import et.restlink.sas.subscriber.dto.DeviceChangeReq;
+import et.restlink.sas.subscriber.dto.KycAgeReq;
+import et.restlink.sas.subscriber.dto.LocationReq;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.UeIdReq;
@@ -123,6 +125,28 @@ public class SubscriberExposureResource {
                                            String body) {
         return handle("call-forwarding", requestId, budgetMs, body, CallForwardingReq.class,
                 ExposureRequestValidator::callForwarding, service::retrieveCallForwarding);
+    }
+
+    @POST
+    @Path(ExposureApi.LOCATION_PATH)
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces({MediaType.APPLICATION_JSON, PROBLEM_JSON})
+    public Response retrieveLocation(@HeaderParam(ExposureApi.HEADER_REQUEST_ID) String requestId,
+                                     @HeaderParam(ExposureApi.HEADER_BUDGET_MS) String budgetMs,
+                                     String body) {
+        return handle("location", requestId, budgetMs, body, LocationReq.class,
+                ExposureRequestValidator::location, service::retrieveLocation);
+    }
+
+    @POST
+    @Path(ExposureApi.KYC_AGE_PATH)
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces({MediaType.APPLICATION_JSON, PROBLEM_JSON})
+    public Response verifyKycAge(@HeaderParam(ExposureApi.HEADER_REQUEST_ID) String requestId,
+                                 @HeaderParam(ExposureApi.HEADER_BUDGET_MS) String budgetMs,
+                                 String body) {
+        return handle("kyc-age", requestId, budgetMs, body, KycAgeReq.class,
+                ExposureRequestValidator::kycAge, service::verifyKycAge);
     }
 
     @POST

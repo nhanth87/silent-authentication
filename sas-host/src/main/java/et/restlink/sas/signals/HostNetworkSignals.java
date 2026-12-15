@@ -77,6 +77,41 @@ public class HostNetworkSignals implements NetworkSignalPort {
         return subscriptionEvidence(info);
     }
 
+    @Override
+    public AreaEvidence location(String msisdnE164) {
+        et.restlink.sas.subscriber.dto.LocationAreaInfo info = ask(msisdnE164, "location",
+                (s, d) -> s.retrieveLocation(ExposureAdapters.context("locate", BUDGET_MS),
+                        new et.restlink.sas.subscriber.dto.LocationReq(bootstrap.afId(), d, null)));
+        return areaEvidence(info);
+    }
+
+    @Override
+    public KycAgeEvidence kycAge(String msisdnE164, KycAgeQuery q) {
+        et.restlink.sas.subscriber.dto.KycAgeInfo info = ask(msisdnE164, "kyc-age",
+                (s, d) -> s.verifyKycAge(ExposureAdapters.context("kycage", BUDGET_MS),
+                        new et.restlink.sas.subscriber.dto.KycAgeReq(bootstrap.afId(), d, q.ageThreshold(),
+                                q.idDocument(), q.name(), q.givenName(), q.familyName(), q.middleNames(),
+                                q.familyNameAtBirth(), q.birthdate(), q.email(),
+                                q.includeContentLock(), q.includeParentalControl())));
+        return kycEvidence(info);
+    }
+
+    static AreaEvidence areaEvidence(et.restlink.sas.subscriber.dto.LocationAreaInfo info) {
+        if (info == null) {
+            return null;
+        }
+        Instant at = ExposureAdapters.instant(info.lastLocationTime());
+        return at == null ? null : new AreaEvidence(info.latitude(), info.longitude(), info.radius(), at);
+    }
+
+    static KycAgeEvidence kycEvidence(et.restlink.sas.subscriber.dto.KycAgeInfo info) {
+        if (info == null || info.ageCheck() == null) {
+            return null;
+        }
+        return new KycAgeEvidence(info.ageCheck(), info.verifiedStatus(), info.identityMatchScore(),
+                info.contentLock(), info.parentalControl());
+    }
+
     static ChangeEvidence deviceEvidence(DeviceChangeInfo info) {
         if (info == null) {
             return ChangeEvidence.noEvidence();

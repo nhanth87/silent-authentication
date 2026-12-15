@@ -463,8 +463,10 @@ public final class HlrSimulator
             if (asked != null && asked.getLocationInformation() && subscriber.attached()) {
                 ISDNAddressString vlrNumber = pf.createISDNAddressString(
                         AddressNature.international_number, NumberingPlan.ISDN, "251911000001");
+                // CGI 636-01, LAC 100, the cell the subscriber is served by (TS 29.002 17.7.1).
                 CellGlobalIdOrServiceAreaIdOrLAI lai = pf.createCellGlobalIdOrServiceAreaIdOrLAI(
-                        pf.createLAIFixedLength(636, 1, 100));
+                        pf.createCellGlobalIdOrServiceAreaIdFixedLength(636, 1, 100,
+                                state.cellId(subscriber.msisdn())));
                 loc = pf.createLocationInformation(1, null, vlrNumber, null,
                         lai, null, null, null, null, false, false, null, null);
             }

@@ -81,6 +81,68 @@ class FraudSignalsTest {
     }
 
     @Test
+    void locationRetrieveReadsOnlyACompleteCircle() throws Exception {
+        answer("/location-retrieval/v1/retrieve", 200, "{\"lastLocationTime\":\"2026-12-16T01:00:00Z\","
+                + "\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":9.03,\"longitude\":38.74},"
+                + "\"radius\":800.0},\"device\":{\"phoneNumber\":\"+251911111111\"}}");
+        var loc = nv.locationRetrieve(token, "+251911111111", 60);
+        assertEquals(9.03, loc.area().latitude());
+        assertEquals(38.74, loc.area().longitude());
+        assertEquals(800.0, loc.area().radius());
+        assertEquals(Instant.parse("2026-12-16T01:00:00Z"), loc.lastLocationTime());
+        assertEquals("/camara/location-retrieval/v1/retrieve {\"device\":{\"phoneNumber\":\"+251911111111\"},"
+                + "\"maxAge\":60}", bodies.get(0));
+        answer("/location-retrieval/v1/retrieve", 200, "{\"lastLocationTime\":\"2026-12-16T01:00:00Z\"}");
+        assertThrows(NvApiException.class, () -> nv.locationRetrieve(token, null, null));
+        answer("/location-retrieval/v1/retrieve", 422, "{\"status\":422,\"code\":"
+                + "\"LOCATION_RETRIEVAL.UNABLE_TO_LOCATE\",\"message\":\"x\"}");
+        assertEquals("LOCATION_RETRIEVAL.UNABLE_TO_LOCATE",
+                assertThrows(NvApiException.class, () -> nv.locationRetrieve(token, null, null)).code());
+    }
+
+    @Test
+    void locationVerifyReturnsExactlyOneOfThreeVerdicts() throws Exception {
+        var area = new NumberVerificationBackend.Circle(9.03, 38.74, 5000);
+        answer("/location-verification/v3/verify", 200,
+                "{\"verificationResult\":\"PARTIAL\",\"lastLocationTime\":\"2026-12-16T01:00:00Z\",\"matchRate\":42}");
+        var v = nv.locationVerify(token, "+251911111111", area, null);
+        assertEquals("PARTIAL", v.result());
+        assertEquals(42, v.matchRate());
+        assertTrue(bodies.get(0).contains("\"area\":{\"areaType\":\"CIRCLE\",\"center\":{\"latitude\":9.03,"
+                + "\"longitude\":38.74},\"radius\":5000.0}"), bodies.get(0));
+        answer("/location-verification/v3/verify", 200,
+                "{\"verificationResult\":\"MAYBE\",\"lastLocationTime\":\"2026-12-16T01:00:00Z\"}");
+        assertThrows(NvApiException.class, () -> nv.locationVerify(token, null, area, null));
+        answer("/location-verification/v3/verify", 422, "{\"status\":422,\"code\":"
+                + "\"LOCATION_VERIFICATION.UNABLE_TO_FULFILL_MAX_AGE\",\"message\":\"x\"}");
+        assertEquals("LOCATION_VERIFICATION.UNABLE_TO_FULFILL_MAX_AGE",
+                assertThrows(NvApiException.class, () -> nv.locationVerify(token, null, area, 30)).code());
+    }
+
+    @Test
+    void kycAgeIsNeverABooleanAndNotAvailableIsNotOfAge() throws Exception {
+        answer("/kyc-age-verification/v0.3/verify", 200,
+                "{\"ageCheck\":\"true\",\"verifiedStatus\":true,\"identityMatchScore\":90,\"contentLock\":\"false\"}");
+        var identity = new NumberVerificationBackend.KycIdentity(null, null, "Abebe", null, null, null,
+                LocalDate.parse("1990-05-01"), null);
+        var a = nv.kycAgeVerify(token, "+251911111111", 18, identity, true, false);
+        assertTrue(a.ofAge());
+        assertEquals(Boolean.TRUE, a.verifiedStatus());
+        assertEquals(90, a.identityMatchScore());
+        assertEquals("false", a.contentLock());
+        assertEquals("/camara/kyc-age-verification/v0.3/verify {\"phoneNumber\":\"+251911111111\","
+                + "\"ageThreshold\":18,\"givenName\":\"Abebe\",\"birthdate\":\"1990-05-01\","
+                + "\"includeContentLock\":true}", bodies.get(0));
+        answer("/kyc-age-verification/v0.3/verify", 200, "{\"ageCheck\":\"not_available\"}");
+        assertFalse(nv.kycAgeVerify(token, "+251911111111", 18, null, false, false).ofAge());
+        answer("/kyc-age-verification/v0.3/verify", 200, "{\"ageCheck\":true}");
+        assertThrows(NvApiException.class, () -> nv.kycAgeVerify(token, "+251911111111", 18, null, false, false));
+        answer("/kyc-age-verification/v0.3/verify", 404, "{\"status\":404,\"code\":\"IDENTIFIER_NOT_FOUND\",\"message\":\"x\"}");
+        assertEquals("IDENTIFIER_NOT_FOUND", assertThrows(NvApiException.class,
+                () -> nv.kycAgeVerify(token, "+251911111111", 18, null, false, false)).code());
+    }
+
+    @Test
     void numberVerificationV1CallsTheV1Paths() throws Exception {
         answer("/number-verification/v2/verify", 200, "{\"devicePhoneNumberVerified\":false}");
         answer("/number-verification/v1/verify", 200, "{\"devicePhoneNumberVerified\":true}");

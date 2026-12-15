@@ -728,7 +728,8 @@ public final class Jss7MapVerifierBackend
             }
         }
         LocationInformation where = info.getLocationInformation();
-        return AtiResult.answered(reachable, where != null, locationEvidence(where), imeiReported);
+        return AtiResult.answered(reachable, where != null, locationEvidence(where), imeiReported,
+                cellIdentity(where));
     }
 
     @Override
@@ -780,6 +781,26 @@ public final class Jss7MapVerifierBackend
             return new LocationEvidence(age, mcc, mnc);
         } catch (IllegalArgumentException e) {
             return age == null ? null : new LocationEvidence(age, null, null);
+        }
+    }
+
+    /**
+     * The CGI of an ATI answer (MCC, MNC, LAC, cell id) for the cell-site lookup inside sas-ecs;
+     * null for an LAI-only or SAI answer, or an unreadable one. Never logged.
+     */
+    static et.restlink.sas.model.CellIdentity cellIdentity(LocationInformation where) {
+        if (where == null || where.getCellGlobalIdOrServiceAreaIdOrLAI() == null) {
+            return null;
+        }
+        try {
+            var cgi = where.getCellGlobalIdOrServiceAreaIdOrLAI().getCellGlobalIdOrServiceAreaIdFixedLength();
+            if (cgi == null) {
+                return null;
+            }
+            return new et.restlink.sas.model.CellIdentity(String.format("%03d", cgi.getMCC()),
+                    String.format("%02d", cgi.getMNC()), cgi.getLac(), cgi.getCellIdOrServiceAreaCode());
+        } catch (MAPException | RuntimeException e) {
+            return null;
         }
     }
 

@@ -20,6 +20,8 @@ public final class ExposureApi {
     public static final String DEVICE_CHANGE_PATH = "/device-change/retrieve";
     public static final String CALL_FORWARDING_PATH = "/call-forwarding/retrieve";
     public static final String SUBSCRIPTION_PATH = "/subscription/retrieve";
+    public static final String LOCATION_PATH = "/location/retrieve";
+    public static final String KYC_AGE_PATH = "/kyc-age/verify";
     public static final String REDEEM_PATH = "/operator-token/redeem";
 
     public static final String HEADER_REQUEST_ID = "X-Request-Id";
@@ -31,6 +33,8 @@ public final class ExposureApi {
     public static final String SCOPE_DEVICE_CHANGE = "exposure:device-change";
     public static final String SCOPE_CALL_FORWARDING = "exposure:call-forwarding";
     public static final String SCOPE_SUBSCRIPTION = "exposure:subscription";
+    public static final String SCOPE_LOCATION = "exposure:location";
+    public static final String SCOPE_KYC_AGE = "exposure:kyc-age";
     public static final String SCOPE_OPERATOR_TOKEN = "exposure:operator-token";
 
     public static final String UE_REACHABILITY = "UE_REACHABILITY";

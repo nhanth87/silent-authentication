@@ -112,7 +112,7 @@ public final class ControlWebServer {
     /**
      * Changes one subscriber, as the network would see it after a SIM swap, a device swap or a
      * forwarding change: {@code POST /subscriber} with a flat JSON object {@code msisdn} and any of
-     * {@code imsi} (a new SIM), {@code imei} (a new handset, or only a new software version when
+     * {@code imsi} (a new SIM), {@code cell} (the serving cell id, 0..65535), {@code imei} (a new handset, or only a new software version when
      * the first 14 digits stay), {@code cfu}, {@code cfb}, {@code cfnry}, {@code cfnrc} (booleans:
      * unconditional, busy, no reply, not reachable forwarding).
      */
@@ -134,6 +134,9 @@ public final class ControlWebServer {
             }
             if (update.get("imei") instanceof String imei) {
                 state.setImei(m, imei);
+            }
+            if (update.get("cell") instanceof Number cell) {
+                state.setCellId(m, cell.intValue());
             }
         } catch (IllegalArgumentException e) {
             throw new BadRequest(e.getMessage());

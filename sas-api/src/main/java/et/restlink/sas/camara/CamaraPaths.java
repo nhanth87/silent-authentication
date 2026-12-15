@@ -18,6 +18,9 @@ public final class CamaraPaths {
     private static final String CALL_FORWARDING_SIGNAL_PREFIX = "/call-forwarding-signal/";
     private static final String NUMBER_RECYCLING_PREFIX = "/number-recycling/";
     private static final String KYC_TENURE_PREFIX = "/kyc-tenure/";
+    private static final String LOCATION_RETRIEVAL_PREFIX = "/location-retrieval/";
+    private static final String LOCATION_VERIFICATION_PREFIX = "/location-verification/";
+    private static final String KYC_AGE_PREFIX = "/kyc-age-verification/";
     /** Desktop → phone hand-off (Restlink extension, not a CAMARA-published API). */
     private static final String QR_SESSION_PREFIX = "/qr-session/";
 
@@ -55,6 +58,9 @@ public final class CamaraPaths {
                 || path.startsWith(CALL_FORWARDING_SIGNAL_PREFIX)
                 || path.startsWith(NUMBER_RECYCLING_PREFIX)
                 || path.startsWith(KYC_TENURE_PREFIX)
+                || path.startsWith(LOCATION_RETRIEVAL_PREFIX)
+                || path.startsWith(LOCATION_VERIFICATION_PREFIX)
+                || path.startsWith(KYC_AGE_PREFIX)
                 || path.startsWith(QR_SESSION_PREFIX);
     }
 

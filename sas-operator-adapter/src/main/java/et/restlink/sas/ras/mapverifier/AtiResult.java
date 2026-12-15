@@ -21,30 +21,39 @@ import et.restlink.sas.model.VerificationEvidence;
  * @param locationPresent the answer carried locationInformation
  * @param location        location evidence metadata (age + serving PLMN), or null
  * @param imeiReported    the answer carried an IMEI
+ * @param cell            the CGI the answer carried, for the location lookup inside sas-ecs only; null
+ *                        when absent. Never leaves sas-ecs, never logged.
  * @param error           the MAP user error when REFUSED, else null
  */
 public record AtiResult(MapOutcome outcome, boolean reachable, boolean locationPresent,
-                        LocationEvidence location, boolean imeiReported, MapUserError error) {
+                        LocationEvidence location, boolean imeiReported, et.restlink.sas.model.CellIdentity cell,
+                        MapUserError error) {
 
     /** Evidence protocol label of an answered interrogation. */
     public static final String PROTOCOL = "MAP:ATI";
 
     public static AtiResult answered(boolean reachable, boolean locationPresent,
                                      LocationEvidence location, boolean imeiReported) {
-        return new AtiResult(MapOutcome.ANSWERED, reachable, locationPresent, location, imeiReported, null);
+        return answered(reachable, locationPresent, location, imeiReported, null);
+    }
+
+    public static AtiResult answered(boolean reachable, boolean locationPresent,
+                                     LocationEvidence location, boolean imeiReported,
+                                     et.restlink.sas.model.CellIdentity cell) {
+        return new AtiResult(MapOutcome.ANSWERED, reachable, locationPresent, location, imeiReported, cell, null);
     }
 
     public static AtiResult refused(MapUserError error) {
-        return new AtiResult(MapOutcome.REFUSED, false, false, null, false,
+        return new AtiResult(MapOutcome.REFUSED, false, false, null, false, null,
                 error == null ? MapUserError.OTHER : error);
     }
 
     public static AtiResult timeout() {
-        return new AtiResult(MapOutcome.TIMEOUT, false, false, null, false, null);
+        return new AtiResult(MapOutcome.TIMEOUT, false, false, null, false, null, null);
     }
 
     public static AtiResult failed() {
-        return new AtiResult(MapOutcome.FAILED, false, false, null, false, null);
+        return new AtiResult(MapOutcome.FAILED, false, false, null, false, null, null);
     }
 
     public boolean answered() {

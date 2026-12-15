@@ -13,6 +13,10 @@ import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.CallForwardingInfo;
 import et.restlink.sas.subscriber.dto.CallForwardingReq;
 import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
+import et.restlink.sas.subscriber.dto.KycAgeInfo;
+import et.restlink.sas.subscriber.dto.KycAgeReq;
+import et.restlink.sas.subscriber.dto.LocationAreaInfo;
+import et.restlink.sas.subscriber.dto.LocationReq;
 import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
 import et.restlink.sas.subscriber.dto.SubscriptionInfo;
@@ -73,6 +77,25 @@ public interface SubscriberService {
      */
     default CompletableFuture<ExposureOutcome<SubscriptionInfo>> retrieveSubscription(
             ExposureContext ctx, SubscriptionReq req) {
+        return notOffered();
+    }
+
+    /**
+     * {@code POST /location/retrieve}: the area the network locates the subscriber in (exposure
+     * 1.3.0), or {@code NO_EVIDENCE}. Not offered ⇒ {@code TRANSPORT_UNAVAILABLE}.
+     */
+    default CompletableFuture<ExposureOutcome<LocationAreaInfo>> retrieveLocation(
+            ExposureContext ctx, LocationReq req) {
+        return notOffered();
+    }
+
+    /**
+     * {@code POST /kyc-age/verify}: the age-threshold check of the contract holder (exposure
+     * 1.3.0), or {@code NO_EVIDENCE} for an unknown subscriber. Not offered ⇒
+     * {@code TRANSPORT_UNAVAILABLE}.
+     */
+    default CompletableFuture<ExposureOutcome<KycAgeInfo>> verifyKycAge(
+            ExposureContext ctx, KycAgeReq req) {
         return notOffered();
     }
 
