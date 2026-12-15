@@ -28,10 +28,20 @@ firewalled SMS OTP.
 
 ```
 IP:port:ts  ──[Resolver]──►  MSISDN/IMSI  ──[Verifier]──►  assurance
-   (PGW / GGSN / PCRF / CGNAT)              (MAP PSI/SAI or Diameter S6a ULR + Sh UDR)
+   (PGW / GGSN / PCRF / CGNAT)              (MAP ATI to the own HLR, or Diameter S6a ULR + Sh UDR)
 ```
 
 - **No interconnect ATI** — FS.11 Category 1; SAS queries **own** HLR/HSS only.
+- **ATI to the own HLR, as an allow-listed gsmSCF** (owner decision 2026-12-10) — the verify
+  read is MAP ANY-TIME-INTERROGATION (TS 29.002 clause 8.11.1), carrying the gsmSCF-Address the
+  operator allow-lists on its HLR (clause 8.11.1.3, config `sas.transport.map.gsmscf-address`,
+  preflight PRO-43). **PSI is never sent to the HLR**: clause 8.11.2.1 has the VLR/SGSN/MME
+  answer PSI, not the HLR. **SAI never runs on the verify path**: it consumes real vectors and
+  does not show a SIM change. ATI stays banned on the entitlement (auth-vector) path.
+- **SIM and device change come from history, not from vectors** — sas-ecs records every
+  MAP SendIMSI answer (MSISDN→IMSI, clause 9.2.1) and every IMEI an ATI returns (first 14
+  digits, TAC+SNR); a new IMSI is a SIM change, a new TAC+SNR a device change. Before the first
+  observation the answer is "no change observed since", never "not swapped".
 - **Fail-closed** — missing evidence / timeout never approves, always **FALLBACK**.
 - **Layer split** — the CAMARA gateway (sas-camara) never signals the core and holds no
   identity state; every subscriber fact comes from sas-ecs via `SubscriberService` /
@@ -54,7 +64,7 @@ IP:port:ts  ──[Resolver]──►  MSISDN/IMSI  ──[Verifier]──►  a
 - **One jSS7 stack per host** — the MAP verifier, the EAP auth-vector source and the
   SendIMSI binding share ONE stack. Two stacks collide on the same SCTP local port and the
   loser never gets an association (`No AS found for routing message ... si=3`).
-- **MAP SSN** — SAI/PSI ride SSN 6 (HLR); `SendIMSI` rides **SSN 3 (OAM)**
+- **MAP SSN** — ATI/ATSI and SAI (TS.43 vectors only) ride SSN 6 (HLR); `SendIMSI` rides **SSN 3 (OAM)**
   (TS 29.002). `ss7-ecs.json` routes both, and `MAPService*.activate()` must be called
   after stack start — this jSS7 fork does not activate services itself.
   Shape R retained as production fallback — see
@@ -68,7 +78,7 @@ IP:port:ts  ──[Resolver]──►  MSISDN/IMSI  ──[Verifier]──►  a
 | Stage | Budget | On expiry |
 |-------|--------|-----------|
 | Resolver | 300 ms | FALLBACK |
-| MAP PSI/ATI · Diameter S6a | 2 s | abort dialog, FALLBACK |
+| MAP ATI · Diameter S6a | 2 s | abort dialog, FALLBACK |
 | Total SAS | 3 s | bank normal login |
 
 Assurance sketch: `score = w1*ipBindingFresh + w2*reachable + w3*notSimSwapped +
@@ -77,11 +87,13 @@ claimed present)`. High-value txs → raise threshold or force step-up.
 
 ## 5. Signalling reference
 
-**2G/3G — MAP (intra-net):** PSI (subscriber state+location, preferred), ATI
-(any-time interrogation — **intra-net ONLY**, Cat 1 on interconnect), SAI (auth
-vectors / SIM-swap freshness), SRI-SM (SMS routing). jSS7 (coral-valley):
-`AnyTimeInterrogation*`, `ProvideSubscriberInfo*`, `SendAuthenticationInfo*` via
-`MAPServiceMobility`.
+**2G/3G — MAP (intra-net, to the own HLR):** ATI (state, location, IMEI with the v3 context;
+sas-ecs as an operator-internal gsmSCF the HLR allow-lists — Cat 1 only on interconnect,
+where it stays banned), ATSI (forwarding services, clause 8.11.3), SendIMSI (MSISDN→IMSI,
+SIM-change history), SAI (auth vectors for `POST /ts43` only). PSI is an HLR→VLR operation
+and is not used. SRI-SM is never used (SMS Home Routing). jSS7 (coral-valley):
+`AnyTimeInterrogation*`, `AnyTimeSubscriptionInterrogation*` via `MAPServiceMobility`,
+`SendImsi*` via `MAPServiceOam`.
 
 **LTE/5G — Diameter S6a:** ULR/ULA, NOR/NOA, PUR/PUA (FS.19) + read-only Sh
 UDR/SNR (TS 29.328/29.329). **No AIR/AIA / IDR/IDA on the verify path**: AIR consumes

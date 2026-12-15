@@ -721,12 +721,24 @@ def ecs_checks(p: Profile) -> Report:
     # Owner decision 2026-12-07: test deployments may answer SIM-change lookups at random
     # (sas.ecs.sim-change.source=test-random) until the operator provides a real source.
     # Absent = lab, the application default; anything but lab is refused here.
-    sim_source = (p.get("sas.ecs.sim-change.source") or "lab").strip().lower()
+    sim_source = ",".join(part.strip() for part in
+                          (p.get("sas.ecs.sim-change.source") or "lab").lower().split(","))
     r.add("PRO-38", "SIM-change evidence is never the random test source",
-          sim_source == "lab",
+          sim_source in ("lab", "imsi-history", "lab,imsi-history"),
           f"sas.ecs.sim-change.source={sim_source!r}: a random SIM-change source is fabricated "
-          "evidence — /verify and SIM Swap would answer from a coin toss; only 'lab' may "
-          "run in production")
+          "evidence — /verify and SIM Swap would answer from a coin toss; only 'lab', "
+          "'imsi-history' or 'lab,imsi-history' may run in production")
+
+    # Owner decision 2026-12-10: the MAP verifier reads the own HLR with ATI as an
+    # operator-internal gsmSCF (TS 29.002 clause 8.11.1); the HLR screens the gsmSCF-Address
+    # (clause 8.11.1.3), so a live MAP verifier needs the address the operator allow-listed.
+    gsmscf = (p.get("sas.transport.map.gsmscf-address") or "").strip().lstrip("+")
+    map_live = (p.get("sas.transport.map") or "").strip().lower() == "jss7"
+    r.add("PRO-43", "the MAP verifier has an operator-registered gsmSCF-Address",
+          (not map_live) or (gsmscf.isdigit() and gsmscf != "251911000099"),
+          f"sas.transport.map=jss7 needs sas.transport.map.gsmscf-address (ECS_MAP_GSMSCF_ADDRESS): "
+          f"the E.164 address the operator allow-listed on its HLR; got {gsmscf!r}"
+          if map_live else "MAP verifier not live")
 
     # The lab subscriber table invents subscribers for the in-memory HLR/HSS backends — a
     # test fixture for scripts/camara-test-plan.sh. Quarkus reads a property from the
@@ -1106,6 +1118,10 @@ MUTATIONS: dict[str, list[tuple[str, dict, set[str]]]] = {
          {"PRO-22"}),
         ("exposure surface on before M4", {"sas.exposure.enabled": "true"}, {"PRO-35"}),
         ("random SIM-change source", {"sas.ecs.sim-change.source": "test-random"}, {"PRO-38"}),
+        ("random SIM-change source mixed in", {"ECS_SIM_CHANGE_SOURCE": "test-random"}, {"PRO-38"}),
+        ("live MAP verifier without a gsmSCF address", {"ECS_TRANSPORT_MAP": "jss7"}, {"PRO-43"}),
+        ("live MAP verifier with the lab gsmSCF address",
+         {"ECS_TRANSPORT_MAP": "jss7", "ECS_MAP_GSMSCF_ADDRESS": "251911000099"}, {"PRO-43"}),
         ("lab subscriber table in a properties file",
          {"sas.ecs.lab.subscribers-json": '[{"msisdn":"+251900000900","hasSim":false}]'}, {"PRO-39"}),
         ("lab subscriber table in the environment",

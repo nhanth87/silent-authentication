@@ -45,6 +45,23 @@ class SimChangeConfigTest {
     }
 
     @Test
+    void imsiHistoryJoinsTheOrderAfterTheOperatorRecords() {
+        assertDoesNotThrow(() -> SimChangeConfig.check("imsi-history", 0.5, 1, 30));
+        assertDoesNotThrow(() -> SimChangeConfig.check("lab, imsi-history", 0.5, 1, 30));
+        assertEquals(java.util.List.of("lab", "imsi-history"), SimChangeConfig.order(" LAB ,Imsi-History"));
+        assertEquals(java.util.List.of("lab"), SimChangeConfig.order("lab"));
+    }
+
+    @Test
+    void anOrderThatHidesTheOperatorRecordsOrMixesTestDataFailsTheBoot() {
+        for (String source : new String[] {"imsi-history,lab", "lab,lab", "test-random,imsi-history",
+                "lab,test-random", "lab,", ",imsi-history", "lab,imsi"}) {
+            String why = refused(source, 0.5, 1, 30);
+            assertTrue(why.contains("sas.ecs.sim-change.source"), source + ": " + why);
+        }
+    }
+
+    @Test
     void aRatioOutsideZeroToOneFailsTheBoot() {
         for (double ratio : new double[] {-0.1, 1.1, Double.NaN}) {
             String why = refused("lab", ratio, 1, 30);

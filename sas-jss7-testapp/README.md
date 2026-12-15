@@ -2,18 +2,23 @@
 
 Proves **live SS7 signalling** for the Silent Auth SAS MAP verifier: a
 simulated home HLR answers the exact dialogs `Jss7MapVerifierBackend` opens —
-PSI (`provideSubscriberInfo` v3) and SAI (`sendAuthenticationInfo` v3), never
-ATI — over a real jSS7 (coral-valley 9.2.8-j25) M3UA/SCCP/TCAP/MAP stack on
+ATI (`anyTimeInterrogation` v3) from an allow-listed gsmSCF, ATSI, SendIMSI and SAI
+(`sendAuthenticationInfo` v3, TS.43 vectors only) — and, like a conformant HLR, leaves PSI
+unanswered (TS 29.002 §8.11.2.1: the VLR answers PSI) — over a real jSS7 (coral-valley 9.2.8-j25) M3UA/SCCP/TCAP/MAP stack on
 loopback SCTP, plus an automated live-loop test that runs both stacks in one
 JVM.
 
-FS.11-clean by construction:
+Changed 2026-12-10 (owner decision: ATI to the own HLR as an allow-listed gsmSCF). Before,
+this simulator answered PSI and dropped ATI, so a verifier that sent PSI to the HLR passed in
+the lab and would have failed against the operator's HLR.
 
 | Inbound op | Behaviour |
 |------------|-----------|
-| `provideSubscriberInfo` | ReturnResultLast: `subscriberState=assumedIdle` + `locationInformation` (LAI 636-01-100) while attached; detached ⇒ `returnError(systemFailure)` (TS 29.002 has no `absentSubscriber` in the PSI error list — systemFailure maps cleanly) |
+| `anyTimeInterrogation` | gsmSCF-Address on the allow-list (`--gsmscf-allow`, default `251911000099`, TS 29.002 §8.11.1.3) ⇒ ReturnResultLast with `subscriberState` (`assumedIdle`, or `netDetNotReachable`/`imsiDetached` when detached), `locationInformation` (LAI 636-01-100) and, when asked, the `imei` the VLR holds; any other gsmSCF ⇒ `returnError(ati-NotAllowed 49)`; unknown number ⇒ `unknownSubscriber` |
+| `anyTimeSubscriptionInterrogation` | same allow-list (else `atsi-NotAllowed 60`); `requestedSS-Info` CFU/CFB/CFNRy/CFNRc ⇒ `callForwardingData` with one Ext-ForwFeature whose Ext-SS-Status has P set, and R and A set when the service is active |
+| `sendIMSI` | the IMSI currently serving the number (changes after a SIM swap through the control API) |
+| `provideSubscriberInfo` | **left unanswered** and logged `DROPPED` — the HLR does not answer PSI |
 | `sendAuthenticationInfo` | UMTS quintuplets computed with MILENAGE from the subscriber's K/OPc/SQN, real AUTN included; re-synchronisation info (RAND + AUTS) is honoured; `vectors=0`, an unknown IMSI or a refused AUTS ⇒ `returnError(systemFailure)` |
-| `anyTimeInterrogation` | logged then dropped silently — FS.11 Cat 1 demo, **never answered** |
 
 ## Layout
 
@@ -178,11 +183,12 @@ whole TS.43 chain with [`scripts/ts43-lab-demo.sh`](../scripts/ts43-lab-demo.sh)
 
 Builds BOTH stacks in-process on ephemeral loopback ports and asserts:
 
-1. PSI returns subscriberState + locationInformation within 2000 ms;
+1. PSI addressed to the HLR is left unanswered (TS 29.002 §8.11.2.1);
 2. SAI returns exactly 1 quintuplet within 2000 ms whose XRES/CK/IK are f2/f3/f4 of
    the lab key and whose AUTN verifies (MAC and first sequence number);
-3. ATI gets **no answer within 1500 ms**, dialog aborts cleanly;
-4. detached ⇒ error component ⇒ client fails closed;
+3. ATI from the allow-listed gsmSCF returns the state and the IMEI, and a device swap shows as
+   a new IMEI; ATI from any other gsmSCF gets `ati-NotAllowed`;
+4. detached ⇒ ATI answers `netDetNotReachable` and no IMEI;
 5. vectors=0 ⇒ error component ⇒ client fails closed;
 6. SAI with re-synchronisation info moves the sequence number to the card's value,
    and a forged AUTS gets an error component and no vectors.
@@ -226,9 +232,12 @@ curl -s -X POST http://localhost:8084/v1/verify \
 ```
 
 Watch the signalling land on the simulator: `curl
-http://127.0.0.1:8087/messages` shows each inbound PSI/SAI answered
-(ReturnResultLast) and any stray ATI DROPPED. Detach or starve vectors via
-`POST /state` and the SAS must fall back (fail-closed).
+http://127.0.0.1:8087/messages` shows each inbound ATI/ATSI/SendIMSI/SAI answered
+(ReturnResultLast) and any PSI DROPPED. Detach or starve vectors via `POST /state` and the SAS
+must fall back (fail-closed). Change the network as a test needs it with `POST /subscriber`, a
+flat JSON object: `{"msisdn":"+251911111111", "imsi":"…"}` (SIM swap), `"imei":"…"` (device
+swap; same first 14 digits = only a new software version), `"cfu"|"cfb"|"cfnry"|"cfnrc": true|false`
+(forwarding).
 
 Selection recap: `sas.transport.map=jss7` picks `Jss7MapVerifierBackend`;
 anything else (`memory`) keeps the in-memory backend. If the SAS log shows the

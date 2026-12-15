@@ -64,7 +64,7 @@ class MapVerifierResourceAdaptorTest {
         ra.verify(cmd);
         VerificationEvidence ev = cmd.reply().get(2, TimeUnit.SECONDS);
         assertFalse(ev.failed());
-        assertEquals("MAP-PSI+SAI", ev.protocol());
+        assertEquals("MAP-ATI", ev.protocol());
         assertEquals(0, ra.openDialogs()); // H11 — dialog closed, no leak
     }
 

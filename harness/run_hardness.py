@@ -46,9 +46,9 @@ CONTRACT = {
     "privacy_imsi_never_to_app": True,
     "camara_contract": True,
     "mapping": {
-        "reachable_2g3g": "TS 29.002 provideSubscriberInfo (70)",
+        "reachable_2g3g": "TS 29.002 anyTimeInterrogation (71) to the own HLR, allow-listed gsmSCF (8.11.1.3)",
         "force_reachable": "TS 29.002 anyTimeInterrogation (71) [intra-net only]",
-        "fresh_2g3g": "TS 29.002 sendAuthenticationInfo (56)",
+        "fresh_2g3g": "TS 29.002 sendIMSI (58) MSISDN→IMSI history (9.2.1); no SAI on verify",
         "reachable_lte": "TS 29.272 ULR/ULA (316), PUR/PUA (321)",
         "fresh_lte": "TS 29.328/29.329 Sh UDR/SNR (read-only)",
         "fallback_sms": "TS 29.338 SGd (Diameter SMS, via DEA)",
@@ -601,7 +601,10 @@ def check_exposure_contract(expect, contract):
         problems.append(f"gateway client calls {sorted(called)}, contract has {sorted(path_names)}")
 
     service = java(expect["service_interface"])
-    methods = re.findall(r"CompletableFuture<ExposureOutcome<\w+>>\s+(\w+)\s*\(", service)
+    # The interface's operations: abstract or default methods. A private static helper with the
+    # same return type (e.g. a fail-closed "not offered" answer) is not an operation.
+    methods = re.findall(r"^\s+(?:default\s+)?CompletableFuture<ExposureOutcome<\w+>>\s+(\w+)\s*\(",
+                         service, flags=re.M)
     if len(methods) != len(yaml_paths):
         problems.append(f"SubscriberService has {len(methods)} operations, contract {len(yaml_paths)}")
 

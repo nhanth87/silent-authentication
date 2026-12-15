@@ -12,6 +12,9 @@ import et.restlink.sas.subscriber.dto.MonitoringEventSubscription;
 import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.ProblemDetails;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.UeIdReq;
 
 import java.net.Inet4Address;
@@ -115,6 +118,21 @@ public final class ExposureRequestValidator {
     }
 
     public static Optional<ProblemDetails> simChange(SimChangeReq req) {
+        Optional<ProblemDetails> af = afId(req.afId());
+        return af.isPresent() ? af : msisdn(req.msisdn());
+    }
+
+    public static Optional<ProblemDetails> deviceChange(DeviceChangeReq req) {
+        Optional<ProblemDetails> af = afId(req.afId());
+        return af.isPresent() ? af : msisdn(req.msisdn());
+    }
+
+    public static Optional<ProblemDetails> callForwarding(CallForwardingReq req) {
+        Optional<ProblemDetails> af = afId(req.afId());
+        return af.isPresent() ? af : msisdn(req.msisdn());
+    }
+
+    public static Optional<ProblemDetails> subscription(SubscriptionReq req) {
         Optional<ProblemDetails> af = afId(req.afId());
         return af.isPresent() ? af : msisdn(req.msisdn());
     }

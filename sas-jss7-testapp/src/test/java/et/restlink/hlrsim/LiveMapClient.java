@@ -114,7 +114,7 @@ public final class LiveMapClient implements MAPServiceMobilityListener, MAPDialo
     private final Map<Long, CompletableFuture<PsiResult>> psiPending = new ConcurrentHashMap<>();
     private final Map<Long, CompletableFuture<SendAuthenticationInfoResponse>> saiPending =
             new ConcurrentHashMap<>();
-    private final Map<Long, CompletableFuture<Boolean>> atiAnswered = new ConcurrentHashMap<>();
+    private final Map<Long, CompletableFuture<AtiAnswer>> atiAnswered = new ConcurrentHashMap<>();
 
     public LiveMapClient(String host, int localPort, int hlrPort) {
         this.host = host;
@@ -254,25 +254,36 @@ public final class LiveMapClient implements MAPServiceMobilityListener, MAPDialo
         }
     }
 
-    /** Handle for the negative-path ATI probe: answer future + live dialog. */
-    public record AtiHandle(CompletableFuture<Boolean> answered, MAPDialogMobility dialog) {
+    /** What one ATI got back: an answer (with or without an IMEI) or an error component. */
+    public record AtiAnswer(boolean answered, boolean reachable, String imei, String errorText) {
     }
 
-    /** ATI is sent ONLY by this negative test to prove the sim never answers it. */
-    public AtiHandle runAti(String imsi) throws Exception {
+    /** Handle for one ATI: answer future + live dialog. */
+    public record AtiHandle(CompletableFuture<AtiAnswer> answered, MAPDialogMobility dialog) {
+    }
+
+    /**
+     * ATI to the HLR (TS 29.002 clause 8.11.1) for a number, with this gsmSCF-Address,
+     * asking for location, state and IMEI.
+     */
+    public AtiHandle runAti(String msisdn, String gsmScfDigits) throws Exception {
         MAPDialogMobility dialog = openDialog(MAPApplicationContextName.anyTimeEnquiryContext);
         Long dialogId = dialog.getLocalDialogId();
-        CompletableFuture<Boolean> future = new CompletableFuture<>();
+        CompletableFuture<AtiAnswer> future = new CompletableFuture<>();
         atiAnswered.put(dialogId, future);
         try {
             var pf = mapProvider.getMAPParameterFactory();
-            IMSI imsiParam = pf.createIMSI(imsi);
+            ISDNAddressString number = pf.createISDNAddressString(
+                    org.restcomm.protocols.ss7.map.api.primitives.AddressNature.international_number,
+                    org.restcomm.protocols.ss7.map.api.primitives.NumberingPlan.ISDN, msisdn.replaceFirst("^\\+", ""));
+            // locationInformation, subscriberState, extension, currentLocation, domain,
+            // imei, ms-classmark, mnpRequestedInfo, t-adsData
             RequestedInfo requestedInfo = pf.createRequestedInfo(
-                    true, true, null, false, DomainType.csDomain, false, false, false, false);
+                    true, true, null, false, DomainType.csDomain, true, false, false, false);
             ISDNAddressString gsmScf = pf.createISDNAddressString(
                     org.restcomm.protocols.ss7.map.api.primitives.AddressNature.international_number,
-                    org.restcomm.protocols.ss7.map.api.primitives.NumberingPlan.ISDN, DEFAULT_LOCAL_GT);
-            dialog.addAnyTimeInterrogationRequest(pf.createSubscriberIdentity(imsiParam),
+                    org.restcomm.protocols.ss7.map.api.primitives.NumberingPlan.ISDN, gsmScfDigits);
+            dialog.addAnyTimeInterrogationRequest(pf.createSubscriberIdentity(number),
                     requestedInfo, gsmScf, null);
             dialog.send();
             return new AtiHandle(future, dialog);
@@ -366,10 +377,14 @@ public final class LiveMapClient implements MAPServiceMobilityListener, MAPDialo
     @Override
     public void onAnyTimeInterrogationResponse(AnyTimeInterrogationResponse resp) {
         MAPDialog dialog = resp.getMAPDialog();
-        CompletableFuture<Boolean> future = atiAnswered.remove(dialog.getLocalDialogId());
-        LOG.warn("[live-client] UNEXPECTED ATI answer — FS.11 regression in sim?");
+        CompletableFuture<AtiAnswer> future = atiAnswered.remove(dialog.getLocalDialogId());
         if (future != null) {
-            future.complete(Boolean.TRUE);
+            var info = resp.getSubscriberInfo();
+            boolean reachable = info != null && info.getSubscriberState() != null
+                    && info.getSubscriberState().getSubscriberStateChoice()
+                    == org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation.SubscriberStateChoice.assumedIdle;
+            String imei = info != null && info.getIMEI() != null ? info.getIMEI().getIMEI() : null;
+            future.complete(new AtiAnswer(true, reachable, imei, null));
         }
         try {
             dialog.release();
@@ -411,6 +426,10 @@ public final class LiveMapClient implements MAPServiceMobilityListener, MAPDialo
         CompletableFuture<PsiResult> psi = psiPending.remove(dialogId);
         if (psi != null) {
             psi.complete(new PsiResult(false, false, false, why));
+        }
+        CompletableFuture<AtiAnswer> ati = atiAnswered.remove(dialogId);
+        if (ati != null) {
+            ati.complete(new AtiAnswer(false, false, null, why));
         }
         CompletableFuture<SendAuthenticationInfoResponse> sai = saiPending.remove(dialogId);
         if (sai != null) {

@@ -71,6 +71,11 @@ import et.restlink.sas.ras.authvector.InMemoryAuthVectorBackend;
 import et.restlink.sas.ras.binding.SubscriberBindingRaEndpoint;
 import et.restlink.sas.ras.binding.SubscriberBindingResourceAdaptor;
 import et.restlink.sas.ras.binding.backend.MapSendImsiBinding;
+import et.restlink.sas.subscription.SubscriptionSource;
+import et.restlink.sas.subscription.SubscriptionConfig;
+import et.restlink.sas.history.IdentityHistory;
+import et.restlink.sas.history.IdentityHistories;
+import et.restlink.sas.ras.mapverifier.ForwardingType;
 import et.restlink.sas.ras.binding.backend.SubscriberDbBinding;
 import et.restlink.sas.ras.mapverifier.Jss7MapVerifierBackend;
 import et.restlink.sas.ras.swxverifier.CorsacSwxVerifierBackend;
@@ -94,8 +99,10 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
@@ -148,6 +155,13 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
 
     @Inject
     SimChangeConfig simChangeConfig;
+
+    /** Network-observed MSISDN→IMSI and MSISDN→IMEI history (contract 1.2.0). */
+    @Inject
+    IdentityHistories histories;
+
+    @Inject
+    SubscriptionConfig subscriptionConfig;
 
     @Inject
     Ts43Config ts43Config;
@@ -202,6 +216,7 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
                 ts43Config.legacyShapeEnabled());
         // Before any transport starts: a SIM-change setting outside the contract refuses the boot.
         simChangeConfig.validate();
+        subscriptionConfig.validate();
         // Same rule for the lab subscriber table: outside the format, no boot.
         useLabSubscribers(parseLabSubscribers(labSubscribersJson == null ? null : labSubscribersJson.orElse(null)));
         if (!labSubscribers.isEmpty()) {
@@ -305,6 +320,7 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
             Jss7MapVerifierBackend stack = mapStack();
             MapSendImsiBinding smi = new MapSendImsiBinding(stack.mapProvider(),
                     transportConfig.jss7HlrGt(), transportConfig.jss7LocalGt());
+            smi.setImsiObserver(observer(histories.imsi()));
             smi.start();
             mapSendImsiBinding = smi;
             ra.addBackend("map-smi", smi);
@@ -344,9 +360,11 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
                     simChangeConfig.swappedRatio(), simChangeConfig.recentHours(), simChangeConfig.oldDays());
         }
         SubscriberSbb.Sources sources = new SubscriberSbb.Sources(resolverSource,
-                exposureConfig.monitoringViaS6a(), liveMap,
-                liveMap ? "MAP_PSI" : "LAB_HLR", liveS6a ? "S6A_ULR" : "LAB_HSS",
-                simChange);
+                exposureConfig.monitoringViaS6a(), liveMap ? "MAP_ATI" : "LAB_HLR",
+                liveS6a ? "S6A_ULR" : "LAB_HSS", simChange,
+                usesImsiHistory(simChangeConfig.source()) ? histories.imsi() : null,
+                histories.imei(), SubscriberSbb.IMEI_HISTORY,
+                liveMap ? "MAP_ATSI" : "LAB_HLR", subscriptionSource());
         container.registerSbbType(SubscriberSbb.class,
                 () -> new SubscriberSbb(exposureCoordinator, sources, redemption));
         container.mapEventToSbb(SubscriberQueryEvent.class, "SubscriberSbb");
@@ -413,11 +431,26 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
         MapVerifierBackend backend;
         boolean live = transportConfig.useJss7Map() && hasJss7Config();
         if (live) {
-            backend = mapStack();
+            Jss7MapVerifierBackend stack = mapStack();
+            stack.setImeiObserver(observer(histories.imei()));
+            backend = stack;
         } else {
             InMemoryMapVerifierBackend lab = new InMemoryMapVerifierBackend();
             lab.seed("+251911111111", "655010000000001", true, daysAgo(10), "AA");
             seedLabSubscribers(lab::seed);
+            for (LabSubscriber row : labSubscribers) {
+                if (row.imei() != null) {
+                    lab.seedImei(row.msisdn(), row.imei());
+                }
+                if (row.hasSim()) {
+                    Map<ForwardingType, Boolean> fwd = new java.util.EnumMap<>(ForwardingType.class);
+                    for (ForwardingType t : ForwardingType.values()) {
+                        fwd.put(t, row.forwarding().contains(t));
+                    }
+                    lab.seedForwarding(row.msisdn(), fwd);
+                }
+            }
+            lab.setImeiObserver(observer(histories.imei()));
             inMemoryMapBackend = lab;
             backend = lab;
         }
@@ -502,13 +535,65 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
     static SubscriberSbb.SimChangeSource simChangeSource(String source, SubscriberSbb.SimChangeSource lab,
                                                          double swappedRatio, int recentHours, int oldDays) {
         SimChangeConfig.check(source, swappedRatio, recentHours, oldDays);
-        return switch (SimChangeConfig.normalize(source)) {
+        // The synchronous head of the order; imsi-history (always last) is asked by the SBB
+        // through the binding RA when the head says nothing.
+        return switch (SimChangeConfig.order(source).get(0)) {
             case SimChangeConfig.SOURCE_LAB -> lab;
             case SimChangeConfig.SOURCE_TEST_RANDOM -> new RandomTestSimChangeSource(swappedRatio,
                     Duration.ofHours(recentHours), Duration.ofDays(oldDays));
+            case SimChangeConfig.SOURCE_IMSI_HISTORY -> msisdn -> Optional.empty();
             default -> throw new IllegalStateException(
                     SimChangeConfig.SOURCE + "='" + source + "' is not a SIM-change source");
         };
+    }
+
+    /** Records network observations; a store failure never fails the signalling exchange. */
+    private static et.restlink.sas.ras.mapverifier.IdentityObserver observer(IdentityHistory history) {
+        return (msisdn, identity) -> {
+            try {
+                history.observe(msisdn, identity, java.time.Instant.now());
+            } catch (RuntimeException e) {
+                LOG.warn("[ECS] identity history not recorded: {}", e.toString());
+            }
+        };
+    }
+
+    /** {@code sas.ecs.subscription.source}: {@code lab} reads the lab table, {@code none} has nothing. */
+    private SubscriptionSource subscriptionSource() {
+        if (!SubscriptionConfig.SOURCE_LAB.equals(subscriptionConfig.source())) {
+            return SubscriptionSource.NONE;
+        }
+        Map<String, LabSubscription> byNumber = new java.util.HashMap<>();
+        for (LabSubscriber row : labSubscribers) {
+            if (row.subscription() != null) {
+                byNumber.put(row.msisdn(), row.subscription());
+            }
+        }
+        LOG.warn("[ECS] subscription history is the LAB TABLE ({} rows) — never in production (PRO-39)",
+                byNumber.size());
+        return new SubscriptionSource() {
+            @Override
+            public Optional<Record> lookup(String msisdnE164) {
+                LabSubscription l = byNumber.get(msisdnE164);
+                if (l == null) {
+                    return Optional.empty();
+                }
+                java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneOffset.UTC);
+                return Optional.of(new Record(today.minusDays(l.subscriberSinceDaysAgo()),
+                        today.minusDays(l.numberAssignedDaysAgo()), l.contractType(),
+                        today.minusDays(l.evaluableFromDaysAgo())));
+            }
+
+            @Override
+            public String evidenceSource() {
+                return "LAB_SUBSCRIPTIONS";
+            }
+        };
+    }
+
+    /** True when {@code imsi-history} is part of the SIM-change source order. */
+    static boolean usesImsiHistory(String source) {
+        return SimChangeConfig.order(source).contains(SimChangeConfig.SOURCE_IMSI_HISTORY);
     }
 
     // ---- lab subscriber table -------------------------------------------------
@@ -520,7 +605,12 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
      * ever bound to it.
      */
     record LabSubscriber(String msisdn, String imsi, boolean hasSim, Long simChangeHoursAgo,
-                         Long activationHoursAgo) {
+                         Long activationHoursAgo, String imei, Set<ForwardingType> forwarding,
+                         LabSubscription subscription) {
+
+        LabSubscriber(String msisdn, String imsi, boolean hasSim, Long simChangeHoursAgo, Long activationHoursAgo) {
+            this(msisdn, imsi, hasSim, simChangeHoursAgo, activationHoursAgo, null, Set.of(), null);
+        }
 
         /** When the serving SIM was bound: the last swap, else the activation. */
         long simBoundAtEpochMs(long nowEpochMs) {
@@ -535,8 +625,19 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
         void seed(String msisdn, String imsi, boolean attached, long lastImsiChangeEpochMs, String region);
     }
 
+    /**
+     * Optional subscription history of a lab row (tenure / number recycling): days ago the current
+     * holder became a subscriber, the number was assigned to that holder, and the operator's
+     * evaluable window starts; contract type PAYG, PAYM or BUSINESS.
+     */
+    record LabSubscription(long subscriberSinceDaysAgo, long numberAssignedDaysAgo, String contractType,
+                           long evaluableFromDaysAgo) {
+    }
+
     private static final Set<String> LAB_ROW_FIELDS =
-            Set.of("msisdn", "imsi", "hasSim", "simChange", "activation");
+            Set.of("msisdn", "imsi", "hasSim", "simChange", "activation", "imei", "forwarding", "subscription");
+    private static final Set<String> LAB_SUBSCRIPTION_FIELDS = Set.of("subscriberSinceDaysAgo",
+            "numberAssignedDaysAgo", "contractType", "evaluableFromDaysAgo");
 
     /**
      * Parses {@value #LAB_SUBSCRIBERS}: a JSON array of
@@ -584,10 +685,13 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
                 throw badLabTable(at + "hasSim must be true or false");
             }
             if (!row.get("hasSim").asBoolean()) {
-                if (row.has("imsi") || row.hasNonNull("simChange") || row.has("activation")) {
-                    throw badLabTable(at + "a row with hasSim=false has no imsi, simChange or activation");
+                if (row.has("imsi") || row.hasNonNull("simChange") || row.has("activation") || row.has("imei")
+                        || row.has("forwarding")) {
+                    throw badLabTable(at + "a row with hasSim=false has no imsi, simChange, activation, imei"
+                            + " or forwarding");
                 }
-                rows.add(new LabSubscriber(msisdn, null, false, null, null));
+                rows.add(new LabSubscriber(msisdn, null, false, null, null, null, Set.of(),
+                        labSubscription(row.get("subscription"), at)));
                 continue;
             }
             String imsi = row.path("imsi").isTextual() ? row.get("imsi").asText() : "";
@@ -603,9 +707,72 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
             if (simChange != null && simChange > activation) {
                 throw badLabTable(at + "simChange cannot be older than activation");
             }
-            rows.add(new LabSubscriber(msisdn, imsi, true, simChange, activation));
+            String imei = null;
+            if (row.has("imei")) {
+                // IMEI 15 digits or IMEISV 16 (3GPP TS 23.003 clause 6.2); compared on TAC+SNR.
+                imei = row.path("imei").isTextual() ? row.get("imei").asText() : "";
+                if (!imei.matches("[0-9]{15,16}")) {
+                    throw badLabTable(at + "imei must be 15 (IMEI) or 16 (IMEISV) digits");
+                }
+            }
+            Set<ForwardingType> forwarding = new java.util.TreeSet<>();
+            if (row.has("forwarding")) {
+                JsonNode list = row.get("forwarding");
+                if (!list.isArray()) {
+                    throw badLabTable(at + "forwarding must be an array of " + Arrays.toString(ForwardingType.values()));
+                }
+                for (JsonNode t : list) {
+                    try {
+                        if (!t.isTextual() || !forwarding.add(ForwardingType.valueOf(t.asText()))) {
+                            throw new IllegalArgumentException();
+                        }
+                    } catch (IllegalArgumentException e) {
+                        throw badLabTable(at + "forwarding holds each of " + Arrays.toString(ForwardingType.values())
+                                + " at most once");
+                    }
+                }
+            }
+            rows.add(new LabSubscriber(msisdn, imsi, true, simChange, activation, imei, Set.copyOf(forwarding),
+                    labSubscription(row.get("subscription"), at)));
         }
         return List.copyOf(rows);
+    }
+
+    /** The optional {@code subscription} object of a lab row; absent is {@code null}. */
+    private static LabSubscription labSubscription(JsonNode node, String at) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isObject()) {
+            throw badLabTable(at + "subscription must be an object");
+        }
+        for (var names = node.fieldNames(); names.hasNext(); ) {
+            if (!LAB_SUBSCRIPTION_FIELDS.contains(names.next())) {
+                throw badLabTable(at + "subscription: unknown field (known: " + new TreeSet<>(LAB_SUBSCRIPTION_FIELDS) + ")");
+            }
+        }
+        long since = labDays(node.get("subscriberSinceDaysAgo"), at + "subscription.subscriberSinceDaysAgo");
+        long assigned = labDays(node.get("numberAssignedDaysAgo"), at + "subscription.numberAssignedDaysAgo");
+        long window = labDays(node.get("evaluableFromDaysAgo"), at + "subscription.evaluableFromDaysAgo");
+        if (assigned > since) {
+            throw badLabTable(at + "subscription: the number cannot be assigned before the holder became a subscriber");
+        }
+        String contract = null;
+        if (node.has("contractType")) {
+            contract = node.path("contractType").isTextual() ? node.get("contractType").asText() : "";
+            if (!Set.of("PAYG", "PAYM", "BUSINESS").contains(contract)) {
+                throw badLabTable(at + "subscription.contractType must be PAYG, PAYM or BUSINESS");
+            }
+        }
+        return new LabSubscription(since, assigned, contract, window);
+    }
+
+    private static long labDays(JsonNode node, String what) {
+        if (node == null || !node.isIntegralNumber() || !node.canConvertToLong() || node.asLong() < 0
+                || node.asLong() > 36_500) {
+            throw badLabTable(what + " must be whole days, 0 to 36500");
+        }
+        return node.asLong();
     }
 
     /** {@code {"hoursAgo": n}} with a whole n >= 0; JSON null or absent is {@code null}. */
@@ -676,6 +843,24 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
     }
 
     @Override
+    public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.DeviceChangeInfo>> retrieveDeviceChange(
+            ExposureContext ctx, et.restlink.sas.subscriber.dto.DeviceChangeReq req) {
+        return submit(SubscriberQueryEvent.Operation.DEVICE_CHANGE, ctx, req, null);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.CallForwardingInfo>> retrieveCallForwarding(
+            ExposureContext ctx, et.restlink.sas.subscriber.dto.CallForwardingReq req) {
+        return submit(SubscriberQueryEvent.Operation.CALL_FORWARDING, ctx, req, null);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<et.restlink.sas.subscriber.dto.SubscriptionInfo>> retrieveSubscription(
+            ExposureContext ctx, et.restlink.sas.subscriber.dto.SubscriptionReq req) {
+        return submit(SubscriberQueryEvent.Operation.SUBSCRIPTION, ctx, req, null);
+    }
+
+    @Override
     public CompletableFuture<ExposureOutcome<SubscriberVerificationResult>> redeemOperatorToken(
             ExposureContext ctx, OperatorTokenRedeemReq req) {
         return submit(SubscriberQueryEvent.Operation.REDEEM, ctx, req, null);
@@ -725,8 +910,9 @@ public class EcsBootstrap implements SasEntitlementEngine, Ts43Engine, Subscribe
     /** One MAP stack per process: SAI and SendIMSI share the association to the HLR. */
     private Jss7MapVerifierBackend mapStack() {
         if (jss7MapBackend == null) {
+            String gsmScf = transportConfig.mapGsmScfAddress();
             jss7MapBackend = new Jss7MapVerifierBackend(Path.of(transportConfig.jss7ConfigPath()),
-                    transportConfig.jss7HlrGt(), transportConfig.jss7LocalGt());
+                    transportConfig.jss7HlrGt(), transportConfig.jss7LocalGt(), gsmScf.isEmpty() ? null : gsmScf);
             jss7MapBackend.start();
         }
         return jss7MapBackend;

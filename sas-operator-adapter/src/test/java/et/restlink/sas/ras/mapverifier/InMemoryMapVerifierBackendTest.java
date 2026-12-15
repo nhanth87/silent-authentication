@@ -17,12 +17,13 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * MAP verifier backend tests (PSI + SAI, never ATI) — the 2G/3G identity-plane
- * stage of the Silent Auth SAS. Mirrors {@code InMemoryS6aVerifierBackendTest}
- * and {@code InMemorySwxVerifierBackendTest}.
+ * MAP verifier backend tests (lab stand-in for one ATI to the own HLR; never PSI to the
+ * HLR, never SAI on the verify path) — the 2G/3G identity-plane stage of the Silent Auth
+ * SAS. Mirrors {@code InMemoryS6aVerifierBackendTest} and
+ * {@code InMemorySwxVerifierBackendTest}.
  *
- * <p>Covers harness gates H1 (one PSI probe), H2 (no interconnect ATI) and H3
- * (SIM-swap freshness via SAI) at the unit level.</p>
+ * <p>Covers harness gates H1 (one ATI probe to the own HLR) and H2 (ATI never from or
+ * towards interconnect) at the unit level.</p>
  */
 class InMemoryMapVerifierBackendTest {
 
@@ -44,16 +45,40 @@ class InMemoryMapVerifierBackendTest {
         assertTrue(ev.reachable());
         assertTrue(ev.notSimSwapped());
         assertTrue(ev.locationPlausible());
-        assertEquals("MAP-PSI+SAI", ev.protocol());
+        assertEquals("MAP-ATI", ev.protocol());
     }
 
     @Test
-    void usesPsiAndSaiNeverAti() throws Exception {
+    void standsInForAtiNeverPsiOrSai() throws Exception {
         backend.seed(MSISDN, IMSI, true, daysAgo(10), "AA");
         VerificationEvidence ev = backend.verify(MSISDN, IMSI, AccessTech.GS_2G3G, now()).get();
-        // H2 — the evidence must come from PSI+SAI; ATI is FS.11 Category 1.
-        assertFalse(ev.protocol().toUpperCase().contains("ATI"));
+        // H1/H2 — the evidence stands for ATI to the own HLR; PSI is sent BY the HLR
+        // (TS 29.002 clause 8.11.2.1) and SAI hands out vectors.
+        assertFalse(ev.protocol().toUpperCase().contains("PSI"));
+        assertFalse(ev.protocol().toUpperCase().contains("SAI"));
         assertTrue(MapVerifierBackend.NO_INTERCONNECT_ATI);
+    }
+
+    @Test
+    void interrogateReportsASeededImeiToTheObserverAsTacAndSerial() throws Exception {
+        backend.seed(MSISDN, IMSI, true, daysAgo(10), "AA");
+        backend.seedImei(MSISDN, "3520990017614801");
+        java.util.List<String> seen = new java.util.ArrayList<>();
+        backend.setImeiObserver((msisdn, imei) -> seen.add(imei));
+        AtiResult r = backend.interrogate(MSISDN).get();
+        assertTrue(r.answered());
+        assertTrue(r.imeiReported());
+        assertEquals(java.util.List.of("35209900176148"), seen);
+        assertEquals(MapUserError.UNKNOWN_SUBSCRIBER, backend.interrogate("+251900000000").get().error());
+    }
+
+    @Test
+    void forwardingReportsOnlyTheSeededServices() throws Exception {
+        backend.seed(MSISDN, IMSI, true, daysAgo(10), "AA");
+        assertTrue(backend.forwarding(MSISDN).get().reported().isEmpty());
+        backend.seedForwarding(MSISDN, java.util.Map.of(ForwardingType.UNCONDITIONAL, true));
+        assertEquals(java.util.Map.of(ForwardingType.UNCONDITIONAL, true),
+                backend.forwarding(MSISDN).get().reported());
     }
 
     @Test
@@ -62,7 +87,7 @@ class InMemoryMapVerifierBackendTest {
                 .get();
         assertTrue(ev.failed());
         assertEquals(FallbackReason.VERIFY_ERROR, ev.failure());
-        assertEquals("MAP-PSI", ev.protocol());
+        assertEquals("MAP-ATI", ev.protocol());
     }
 
     @Test

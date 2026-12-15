@@ -17,6 +17,9 @@ public final class ExposureApi {
     public static final String UE_ID_PATH = "/ue-id/retrieve";
     public static final String MONITORING_PATH = "/monitoring-event/{scsAsId}/subscriptions";
     public static final String SIM_CHANGE_PATH = "/sim-change/retrieve";
+    public static final String DEVICE_CHANGE_PATH = "/device-change/retrieve";
+    public static final String CALL_FORWARDING_PATH = "/call-forwarding/retrieve";
+    public static final String SUBSCRIPTION_PATH = "/subscription/retrieve";
     public static final String REDEEM_PATH = "/operator-token/redeem";
 
     public static final String HEADER_REQUEST_ID = "X-Request-Id";
@@ -25,6 +28,9 @@ public final class ExposureApi {
     public static final String SCOPE_UE_ID = "exposure:ue-id";
     public static final String SCOPE_MONITORING = "exposure:monitoring";
     public static final String SCOPE_SIM_CHANGE = "exposure:sim-change";
+    public static final String SCOPE_DEVICE_CHANGE = "exposure:device-change";
+    public static final String SCOPE_CALL_FORWARDING = "exposure:call-forwarding";
+    public static final String SCOPE_SUBSCRIPTION = "exposure:subscription";
     public static final String SCOPE_OPERATOR_TOKEN = "exposure:operator-token";
 
     public static final String UE_REACHABILITY = "UE_REACHABILITY";
@@ -33,6 +39,17 @@ public final class ExposureApi {
     public static final String LAST_KNOWN_LOCATION = "LAST_KNOWN_LOCATION";
 
     public static final String AUTH_METHOD_EAP_AKA = "EAP-AKA";
+
+    /** CallForwarding.type values (contract 1.2.0), in the order the answer lists them. */
+    public static final String FORWARDING_UNCONDITIONAL = "UNCONDITIONAL";
+    public static final String FORWARDING_BUSY = "BUSY";
+    public static final String FORWARDING_NO_REPLY = "NO_REPLY";
+    public static final String FORWARDING_NOT_REACHABLE = "NOT_REACHABLE";
+    public static final java.util.List<String> FORWARDING_TYPES = java.util.List.of(
+            FORWARDING_UNCONDITIONAL, FORWARDING_BUSY, FORWARDING_NO_REPLY, FORWARDING_NOT_REACHABLE);
+
+    /** SubscriptionInfo.contractType values (contract 1.2.0). */
+    public static final Set<String> CONTRACT_TYPES = Set.of("PAYG", "PAYM", "BUSINESS");
 
     public static final Pattern REQUEST_ID = Pattern.compile("^[A-Za-z0-9._:-]{8,64}$");
     public static final Pattern MSISDN = Pattern.compile("^[0-9]{5,15}$");

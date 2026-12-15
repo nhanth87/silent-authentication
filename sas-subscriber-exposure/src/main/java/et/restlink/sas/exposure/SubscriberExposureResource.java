@@ -17,7 +17,10 @@ import et.restlink.sas.subscriber.SubscriberService;
 import et.restlink.sas.subscriber.dto.MonitoringEventSubscription;
 import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.ProblemDetails;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.UeIdReq;
 
 import jakarta.inject.Inject;
@@ -98,6 +101,39 @@ public class SubscriberExposureResource {
                                       String body) {
         return handle("sim-change", requestId, budgetMs, body, SimChangeReq.class,
                 ExposureRequestValidator::simChange, service::retrieveSimChange);
+    }
+
+    @POST
+    @Path(ExposureApi.DEVICE_CHANGE_PATH)
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces({MediaType.APPLICATION_JSON, PROBLEM_JSON})
+    public Response retrieveDeviceChange(@HeaderParam(ExposureApi.HEADER_REQUEST_ID) String requestId,
+                                         @HeaderParam(ExposureApi.HEADER_BUDGET_MS) String budgetMs,
+                                         String body) {
+        return handle("device-change", requestId, budgetMs, body, DeviceChangeReq.class,
+                ExposureRequestValidator::deviceChange, service::retrieveDeviceChange);
+    }
+
+    @POST
+    @Path(ExposureApi.CALL_FORWARDING_PATH)
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces({MediaType.APPLICATION_JSON, PROBLEM_JSON})
+    public Response retrieveCallForwarding(@HeaderParam(ExposureApi.HEADER_REQUEST_ID) String requestId,
+                                           @HeaderParam(ExposureApi.HEADER_BUDGET_MS) String budgetMs,
+                                           String body) {
+        return handle("call-forwarding", requestId, budgetMs, body, CallForwardingReq.class,
+                ExposureRequestValidator::callForwarding, service::retrieveCallForwarding);
+    }
+
+    @POST
+    @Path(ExposureApi.SUBSCRIPTION_PATH)
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces({MediaType.APPLICATION_JSON, PROBLEM_JSON})
+    public Response retrieveSubscription(@HeaderParam(ExposureApi.HEADER_REQUEST_ID) String requestId,
+                                         @HeaderParam(ExposureApi.HEADER_BUDGET_MS) String budgetMs,
+                                         String body) {
+        return handle("subscription", requestId, budgetMs, body, SubscriptionReq.class,
+                ExposureRequestValidator::subscription, service::retrieveSubscription);
     }
 
     @POST

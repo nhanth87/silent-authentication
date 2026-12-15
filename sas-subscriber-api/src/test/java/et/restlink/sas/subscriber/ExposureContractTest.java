@@ -25,7 +25,14 @@ import et.restlink.sas.subscriber.dto.MonitoringEventSubscription;
 import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.PlmnId;
 import et.restlink.sas.subscriber.dto.ProblemDetails;
+import et.restlink.sas.subscriber.dto.CallForwarding;
+import et.restlink.sas.subscriber.dto.CallForwardingInfo;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriberVerificationResult;
 import et.restlink.sas.subscriber.dto.UeIdInfo;
@@ -113,6 +120,17 @@ class ExposureContractTest {
                 Map.entry("SimChangeReq", new SimChangeReq("sas-camara", "251911111111")),
                 Map.entry("SimChangeInfo", new SimChangeInfo("251911111111", "2026-09-01T10:00:00Z",
                         "2026-10-01T06:00:00.390Z", "HLR_SIM_DB")),
+                Map.entry("DeviceChangeReq", new DeviceChangeReq("sas-camara", "251911111111")),
+                Map.entry("DeviceChangeInfo", DeviceChangeInfo.changed("251911111111",
+                        "2026-09-01T10:00:00Z", "2026-10-01T06:00:00.390Z", "IMEI_HISTORY")),
+                Map.entry("CallForwardingReq", new CallForwardingReq("sas-camara", "251911111111")),
+                Map.entry("CallForwardingInfo", new CallForwardingInfo("251911111111", List.of(
+                        new CallForwarding(ExposureApi.FORWARDING_UNCONDITIONAL, true),
+                        new CallForwarding(ExposureApi.FORWARDING_BUSY, false)),
+                        "2026-10-01T06:00:00.390Z", "MAP_ATSI")),
+                Map.entry("SubscriptionReq", new SubscriptionReq("sas-camara", "251911111111")),
+                Map.entry("SubscriptionInfo", new SubscriptionInfo("251911111111", "2024-01-15",
+                        "2025-03-01", "PAYM", "2023-01-01", "2026-10-01T06:00:00.390Z", "LAB_SUBSCRIBER")),
                 Map.entry("OperatorTokenRedeemReq", new OperatorTokenRedeemReq("sas-camara",
                         "eyJlcGsiOnsia3R5IjoiRUMiLCJjcnYi", "bank-a-backend")),
                 Map.entry("SubscriberVerificationResult", new SubscriberVerificationResult(
@@ -161,6 +179,91 @@ class ExposureContractTest {
                 .isEmpty(), "null is not a date");
     }
 
+    // ---- contract 1.2.0: monitoredSince, device change, forwarding, subscription ----
+
+    @Test
+    void simChangeThirdShapeIsBoundWithNoChangeSinceMonitoredSince() throws Exception {
+        SimChangeInfo monitored = SimChangeInfo.monitored("251911111111", "2026-12-01T08:00:00Z",
+                "2026-12-10T06:00:00Z", "IMSI_HISTORY");
+        assertEquals("{\"msisdn\":\"251911111111\",\"eventTime\":\"2026-12-10T06:00:00Z\","
+                + "\"evidenceSource\":\"IMSI_HISTORY\",\"monitoredSince\":\"2026-12-01T08:00:00Z\"}",
+                ExposureJson.write(monitored));
+        assertEquals(Set.of(), validate("SimChangeInfo", json(monitored)));
+        assertEquals(monitored, ExposureJson.read(ExposureJson.write(monitored), SimChangeInfo.class).value());
+        String head = "{\"msisdn\":\"251911111111\",\"eventTime\":\"2026-10-01T06:00:00Z\","
+                + "\"evidenceSource\":\"IMSI_HISTORY\"";
+        String since = ",\"monitoredSince\":\"2026-09-01T10:00:00Z\"";
+        assertEquals(Set.of(), validate("SimChangeInfo", json(head + since + ",\"simAssociated\":true}")));
+        assertFalse(validate("SimChangeInfo", json(head + since
+                + ",\"latestSimChange\":\"2026-09-01T10:00:00Z\"}")).isEmpty(), "a date and monitoredSince");
+        assertFalse(validate("SimChangeInfo", json(head + since + ",\"simAssociated\":false}")).isEmpty(),
+                "monitoredSince for a number without a SIM");
+    }
+
+    @Test
+    void deviceChangeAnswerCarriesExactlyOneDateAndNeverTheImei() throws Exception {
+        String head = "{\"msisdn\":\"251911111111\",\"eventTime\":\"2026-10-01T06:00:00Z\","
+                + "\"evidenceSource\":\"IMEI_HISTORY\"";
+        String changed = ",\"latestDeviceChange\":\"2026-09-01T10:00:00Z\"";
+        String since = ",\"monitoredSince\":\"2026-08-01T10:00:00Z\"";
+        assertEquals(Set.of(), validate("DeviceChangeInfo", json(head + changed + "}")));
+        assertEquals(Set.of(), validate("DeviceChangeInfo", json(head + since + "}")));
+        assertEquals(Set.of(), validate("DeviceChangeInfo", json(DeviceChangeInfo.monitored("251911111111",
+                "2026-08-01T10:00:00Z", "2026-10-01T06:00:00Z", "IMEI_HISTORY"))));
+        assertFalse(validate("DeviceChangeInfo", json(head + "}")).isEmpty(), "no date at all");
+        assertFalse(validate("DeviceChangeInfo", json(head + changed + since + "}")).isEmpty(), "both dates");
+        assertFalse(validate("DeviceChangeInfo", json(head + changed
+                + ",\"imei\":\"35209900176148\"}")).isEmpty(), "the IMEI never crosses");
+    }
+
+    @Test
+    void callForwardingAnswerNamesOnlyTheFourServices() throws Exception {
+        String head = "{\"msisdn\":\"251911111111\",\"eventTime\":\"2026-10-01T06:00:00Z\","
+                + "\"evidenceSource\":\"MAP_ATSI\",\"forwardings\":";
+        for (String type : ExposureApi.FORWARDING_TYPES) {
+            assertEquals(Set.of(), validate("CallForwardingInfo",
+                    json(head + "[{\"type\":\"" + type + "\",\"active\":true}]}")), type);
+        }
+        assertFalse(validate("CallForwardingInfo", json(head + "[]}")).isEmpty(), "nothing reported is 404");
+        assertFalse(validate("CallForwardingInfo", json(head + "[{\"type\":\"CONDITIONAL\",\"active\":true}]}"))
+                .isEmpty(), "unknown type");
+        assertFalse(validate("CallForwardingInfo", json(head + "[{\"type\":\"BUSY\"}]}")).isEmpty(),
+                "active is required");
+        assertFalse(validate("CallForwardingInfo", json(head
+                + "[{\"type\":\"BUSY\",\"active\":true,\"forwardedToNumber\":\"251900000000\"}]}"))
+                .isEmpty(), "the forwarded-to number never crosses");
+    }
+
+    @Test
+    void subscriptionAnswerUsesFullDatesAndTheThreeContractTypes() throws Exception {
+        String ok = "{\"msisdn\":\"251911111111\",\"subscriberSince\":\"2024-01-15\","
+                + "\"numberAssignedSince\":\"2025-03-01\",\"evaluableFrom\":\"2023-01-01\","
+                + "\"eventTime\":\"2026-10-01T06:00:00Z\",\"evidenceSource\":\"LAB_SUBSCRIBER\"";
+        assertEquals(Set.of(), validate("SubscriptionInfo", json(ok + "}")), "contractType is optional");
+        for (String type : ExposureApi.CONTRACT_TYPES) {
+            assertEquals(Set.of(), validate("SubscriptionInfo", json(ok + ",\"contractType\":\"" + type + "\"}")));
+        }
+        assertFalse(validate("SubscriptionInfo", json(ok + ",\"contractType\":\"Business\"}")).isEmpty());
+        assertFalse(validate("SubscriptionInfo", json(ok.replace("2024-01-15", "2024-01-15T00:00:00Z") + "}"))
+                .isEmpty(), "a full-date, not a date-time");
+        assertFalse(validate("SubscriptionInfo", json(ok.replace(",\"evaluableFrom\":\"2023-01-01\"", "") + "}"))
+                .isEmpty(), "evaluableFrom is required");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"afId\":\"sas-camara\",\"msisdn\":\"251911111111\"}",
+            "{\"afId\":\"sas-camara\",\"msisdn\":\"+251911111111\"}",
+            "{\"afId\":\"sas-camara\",\"msisdn\":\"2519\"}",
+            "{\"afId\":\"\",\"msisdn\":\"251911111111\"}",
+            "{\"msisdn\":\"251911111111\"}",
+    })
+    void newRequestValidatorsAgreeWithTheSchema(String body) throws Exception {
+        agree("DeviceChangeReq", body, DeviceChangeReq.class, ExposureRequestValidator::deviceChange);
+        agree("CallForwardingReq", body, CallForwardingReq.class, ExposureRequestValidator::callForwarding);
+        agree("SubscriptionReq", body, SubscriptionReq.class, ExposureRequestValidator::subscription);
+    }
+
     // ---- closed sets agree with the document ---------------------------------
 
     @Test
@@ -178,12 +281,14 @@ class ExposureContractTest {
         Set<String> paths = new TreeSet<>();
         openapi.get("paths").fieldNames().forEachRemaining(paths::add);
         assertEquals(new TreeSet<>(List.of(ExposureApi.UE_ID_PATH, ExposureApi.MONITORING_PATH,
-                ExposureApi.SIM_CHANGE_PATH, ExposureApi.REDEEM_PATH)), paths);
+                ExposureApi.SIM_CHANGE_PATH, ExposureApi.DEVICE_CHANGE_PATH, ExposureApi.CALL_FORWARDING_PATH,
+                ExposureApi.SUBSCRIPTION_PATH, ExposureApi.REDEEM_PATH)), paths);
         Set<String> scopes = new TreeSet<>();
         openapi.at("/components/securitySchemes/oAuth2ClientCredentials/flows/clientCredentials/scopes")
                 .fieldNames().forEachRemaining(scopes::add);
         assertEquals(new TreeSet<>(List.of(ExposureApi.SCOPE_UE_ID, ExposureApi.SCOPE_MONITORING,
-                ExposureApi.SCOPE_SIM_CHANGE, ExposureApi.SCOPE_OPERATOR_TOKEN)), scopes);
+                ExposureApi.SCOPE_SIM_CHANGE, ExposureApi.SCOPE_DEVICE_CHANGE, ExposureApi.SCOPE_CALL_FORWARDING,
+                ExposureApi.SCOPE_SUBSCRIPTION, ExposureApi.SCOPE_OPERATOR_TOKEN)), scopes);
         assertTrue(openapi.at("/servers/0/url").asText().endsWith(ExposureApi.BASE_PATH));
     }
 

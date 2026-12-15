@@ -12,6 +12,8 @@ import com.microjainslee.api.RaBootstrapPort;
 import et.restlink.sas.fsm.SasTimeouts;
 import et.restlink.sas.model.FallbackReason;
 import et.restlink.sas.model.VerificationEvidence;
+import et.restlink.sas.ras.mapverifier.command.MapForwardingCommand;
+import et.restlink.sas.ras.mapverifier.command.MapInterrogateCommand;
 import et.restlink.sas.ras.mapverifier.command.MapVerifyCommand;
 
 import org.apache.logging.log4j.LogManager;
@@ -97,6 +99,47 @@ public final class MapVerifierResourceAdaptor {
                 });
         LOG.debug("MAP verify reqId={} msisdn={} dialog={}",
                 cmd.reqId(), cmd.msisdn(), activeDialog.dialogId());
+    }
+
+    /**
+     * One any-time interrogation (location, state, IMEI) — same dialog bookkeeping as
+     * {@link #verify}: the MAP budget bounds it, a non-answer aborts the dialog.
+     */
+    public void interrogate(MapInterrogateCommand cmd) {
+        if (!isActive()) {
+            cmd.reply().complete(AtiResult.failed());
+            return;
+        }
+        run(cmd.reqId(), backend.interrogate(cmd.msisdn()), AtiResult.timeout(), AtiResult.failed(),
+                AtiResult::answered, cmd.reply());
+    }
+
+    /** The call-forwarding state (one any-time subscription interrogation per service). */
+    public void forwarding(MapForwardingCommand cmd) {
+        if (!isActive()) {
+            cmd.reply().complete(ForwardingResult.failed());
+            return;
+        }
+        run(cmd.reqId(), backend.forwarding(cmd.msisdn()), ForwardingResult.timeout(),
+                ForwardingResult.failed(), r -> r.outcome() == MapOutcome.ANSWERED, cmd.reply());
+    }
+
+    private <T> void run(String reqId, CompletableFuture<T> call, T onTimeout, T onError,
+                         java.util.function.Predicate<T> answered, CompletableFuture<T> reply) {
+        MapDialog dialog = new MapDialog(reqId, System.currentTimeMillis());
+        MapDialog existing = dialogs.putIfAbsent(reqId, dialog);
+        final MapDialog activeDialog = existing != null ? existing : dialog;
+        call.completeOnTimeout(onTimeout, SasTimeouts.MAP_MS, TimeUnit.MILLISECONDS)
+                .whenComplete((value, error) -> {
+                    T out = value != null ? value : onError;
+                    if (answered.test(out)) {
+                        activeDialog.close(false);
+                    } else {
+                        activeDialog.abort();
+                    }
+                    dialogs.remove(reqId, activeDialog); // no dialog leak
+                    reply.complete(out);
+                });
     }
 
     /** Explicit abort from the SBB when its local budget expires first. */

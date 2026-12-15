@@ -275,7 +275,7 @@ sequenceDiagram
   G-->>D: 302 code
   Note over G: bank: /token (code + verifier) → ES256 access token
   G->>E: POST /monitoring-event/{afId}/subscriptions  ∥  POST /sim-change/retrieve  [wait 2.2 s]
-  E->>C: MAP PSI or S6a ULR + Sh UDR  ∥  MAP SAI / SIM DB / Sh UDR
+  E->>C: MAP ATI or S6a ULR + Sh UDR  ∥  MAP SendIMSI history / SIM DB / Sh UDR
   C-->>E: answers
   E-->>G: MonitoringEventReports + SimChangeInfo
   Note over G: score → true / false / FALLBACK; CDR keeps evidenceSource
@@ -418,9 +418,9 @@ dependency, so the boundary cannot quietly regress afterwards.
   - The resolver-feed and live-transport preflight checks (former gateway PRO-18..21)
     must be re-homed to sas-ecs together with the authenticated exposure surface (M4).
 - Found in M2 (lab-proven, to fix before production):
-  - Monitoring over live MAP reuses the verifier's PSI **+ SAI** sequence, so each call also
-    requests one authentication vector from the HLR (SQN advance). Monitoring needs PSI only;
-    a PSI-only MAP command is required.
+  - Resolved 2026-12-10: monitoring and verify over live MAP send one ATI to the own HLR (no
+    SAI, so no vector is consumed); PSI is an HLR→VLR operation (TS 29.002 §8.11.2.1) and is no
+    longer sent.
   - The binding RA turns an HLR error into "unresolved", so an HLR failure on SendIMSI is
     answered `404 SUBSCRIBER_NOT_FOUND` rather than `502 NETWORK_ERROR`. Still fail-closed,
     but the cause is wrong and the 404 is cached as definitive for 60 s.

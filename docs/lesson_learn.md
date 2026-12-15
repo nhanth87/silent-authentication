@@ -353,3 +353,22 @@ GetPhoneNumber for the server). Details: `docs/design/ts43-conformance-matrix.md
   `EntitlementWire.VectorFetch.failed(cause)`.
 - **Two JAX-RS resources with the same prefix** (`/camara/qr-session/v1` and `/camara/qr-session/v1/{id}/initiation`)
   can live together: the root resource with more literal characters wins.
+
+## 2026-12-15 — the lab answered a MAP operation the real HLR never answers
+
+- **What happened.** The MAP verifier sent PSI to the HLR. TS 29.002 clause 8.11.2.1 has the
+  VLR, SGSN or MME answer PSI; the HLR sends it. The HLR simulator answered PSI and dropped ATI,
+  so every lab run passed while a conformant HLR would have left every verify unanswered. The
+  same verifier used SAI as its SIM-swap signal: SAI consumes real authentication vectors and
+  does not show a SIM change.
+- **Fix (owner decision 2026-12-10).** The verify read is ATI to the own HLR from a gsmSCF the
+  operator allow-lists (clause 8.11.1.3, `sas.transport.map.gsmscf-address`, preflight PRO-43);
+  SIM change comes from the MSISDN→IMSI history of SendIMSI answers, device change from the
+  IMEI ATI returns (TAC+SNR), forwarding from ATSI. The simulator now behaves like an HLR: it
+  answers ATI only for the allow-listed gsmSCF and leaves PSI unanswered.
+- **Lesson.** A simulator that answers whatever the client sends proves nothing about the
+  direction of an operation. Model each simulated node on the spec's "used by … to request
+  … from …" sentence, and add a test that the node refuses what it would refuse in the field.
+- **Also.** A gate counted a private helper as an interface operation (H28); count with the
+  member's position, not only its type. A persisted history makes a smoke depend on the
+  previous run: start every smoke from a clean store.

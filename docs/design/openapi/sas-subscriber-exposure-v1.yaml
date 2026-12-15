@@ -13,7 +13,11 @@ info:
   # 1.1.0 (2026-12-07): SimChangeInfo gains `simAssociated`; `latestSimChange` is absent exactly
   # when it is `false` (the number is known, no SIM was ever bound). The v1.0.0 answer for a
   # bound SIM is unchanged. Needed by CAMARA sim-swap v2.2.0 retrieve-date.
-  version: 1.1.0
+  # 1.2.0 (2026-12-10): SimChangeInfo gains `monitoredSince` (third 200 shape: a SIM is bound
+  # and no change was observed since then — the network-observed IMSI history). New
+  # operations RetrieveDeviceChange, RetrieveCallForwarding and RetrieveSubscription, each
+  # with its own scope. Every v1.1.0 request and answer is unchanged.
+  version: 1.2.0
   summary: 3GPP-inspired subscriber exposure between the CAMARA gateway and the entitlement server.
   description: |
     Internal API of the Restlink Silent Auth Service. **Caller: sas-camara only.**
@@ -21,8 +25,9 @@ info:
 
     This is a REST API *inspired by* 3GPP network exposure semantics
     (TS 29.522 UEId, TS 29.122 MonitoringEvent). It is **not** a conformant NEF/SCEF
-    implementation and sas-ecs is not an NEF. Two operations (`sim-change`,
-    `operator-token`) are vendor extensions with no 3GPP counterpart.
+    implementation and sas-ecs is not an NEF. Five operations (`sim-change`,
+    `device-change`, `call-forwarding`, `subscription`, `operator-token`) are vendor
+    extensions with no 3GPP exposure counterpart.
 
     Common rules:
     * **Fail closed.** Missing evidence is an error response, never a negative-but-successful
@@ -51,6 +56,7 @@ info:
     - 3GPP TS 29.122 V18.5.0 (OpenAPI 3gpp-monitoring-event 1.3.0-alpha.5, CommonData)
     - 3GPP TS 29.571 (CommonData — Gpsi, IpAddr)
     - 3GPP TS 23.003 clause 3.3 (MSISDN)
+    - 3GPP TS 29.002 clauses 8.11.1 (ATI), 8.11.3 (ATSI), 9.2.1 (SendIMSI), 17.7.5 (SS-Code)
     - RFC 8705 (OAuth 2.0 mutual-TLS client authentication and certificate-bound tokens)
     - RFC 9457 (problem details)
 
@@ -69,6 +75,9 @@ tags:
   - name: UE identity
   - name: Monitoring
   - name: SIM change (extension)
+  - name: Device change (extension)
+  - name: Call forwarding (extension)
+  - name: Subscription (extension)
   - name: Operator token (extension)
 
 paths:
@@ -159,7 +168,7 @@ paths:
         `POST /{scsAsId}/subscriptions`, TS 29.122) in its "immediate report" form: the
         answer is always `200` carrying the report(s). No subscription resource is ever
         created, so there is nothing to read, update or delete afterwards.
-        Supported types: `UE_REACHABILITY`, `LOCATION_REPORTING` (one MAP PSI dialog, or
+        Supported types: `UE_REACHABILITY`, `LOCATION_REPORTING` (one MAP ATI to the own HLR, or
         S6a/Sh on the LTE path, serves both).
       operationId: CreateMonitoringEventSubscription
       x-required-scope: exposure:monitoring
@@ -184,7 +193,7 @@ paths:
         - field: locationType
           3gpp: CURRENT_LOCATION, LAST_KNOWN_LOCATION, …
           here: LAST_KNOWN_LOCATION only
-          why: PSI is sent without a current-location request (no paging).
+          why: ATI is sent without a current-location request (no paging).
         - field: MonitoringEventReport.locationInfo
           3gpp: cell / TA / RA / geographic detail
           here: location evidence metadata only — ageOfLocationInfo, plus plmnId at report level
@@ -239,7 +248,7 @@ paths:
                     plmnId: {mcc: '636', mnc: '01'}
                     locationInfo: {ageOfLocationInfo: 4}
                     eventTime: '2026-10-01T06:00:00.410Z'
-                evidenceSource: MAP_PSI
+                evidenceSource: MAP_ATI
         '400': {$ref: '#/components/responses/400'}
         '401': {$ref: '#/components/responses/401'}
         '403': {$ref: '#/components/responses/403'}
@@ -264,18 +273,26 @@ paths:
         CAMARA Device Swap later. Written in T8 style (`msisdn`, `eventTime`,
         problem details).
 
-        sas-ecs walks the configured source order (`map-smi`, `db`, `sh-udr`, `swx-sar`,
-        later `udm`); the caller never chooses the source. Backs CAMARA SIM Swap
-        `check` / `retrieve-date` and the NV factor `notSimSwapped`.
+        sas-ecs walks its configured SIM-change source order (`sas.ecs.sim-change.source`):
+        operator SIM records first (lab table today, an operator SIM database later), then
+        `imsi-history` — a fresh MAP SendIMSI to the own HLR (TS 29.002 clause 9.2.1) whose
+        answers sas-ecs keeps as (MSISDN, IMSI, firstSeen, lastSeen); the caller never chooses
+        the source. Backs CAMARA SIM Swap `check` / `retrieve-date` and the NV factor
+        `notSimSwapped`.
 
-        Three outcomes, never merged:
+        Four outcomes, never merged:
         * 200, a SIM is bound: `latestSimChange` is when — the latest SIM swap, or the SIM
           activation when the SIM was never swapped (CAMARA counts a first activation as a
           SIM change).
         * 200, `simAssociated: false`: the operator knows the number and no SIM was ever
           bound to it. An explicit statement of a source; there is no `latestSimChange`.
-        * 404 `NO_EVIDENCE`: no source could say anything. The caller must not read it as
-          either of the two answers above.
+        * 200, `monitoredSince` (1.2.0): a SIM is bound and the network-observed history saw
+          no change since `monitoredSince` (when it first saw this SIM). There is no
+          `latestSimChange`: the source cannot say when the SIM was bound before that. With
+          a different IMSI seen earlier the answer is instead the first shape, with
+          `latestSimChange` = when the current IMSI was first seen.
+        * 404 `NO_EVIDENCE`: no source could say anything (SendIMSI failed, no history). The
+          caller must not read it as any of the answers above.
       operationId: RetrieveSimChange
       x-required-scope: exposure:sim-change
       x-sas-stage-budget-ms: 2000
@@ -318,6 +335,13 @@ paths:
                     eventTime: '2026-10-01T06:00:00.390Z'
                     evidenceSource: HLR_SIM_DB
                     simAssociated: false
+                monitored:
+                  summary: A SIM is bound; no change observed since monitoredSince (1.2.0)
+                  value:
+                    msisdn: '251911111111'
+                    monitoredSince: '2026-12-01T08:00:00Z'
+                    eventTime: '2026-12-10T06:00:00.390Z'
+                    evidenceSource: IMSI_HISTORY
         '400': {$ref: '#/components/responses/400'}
         '401': {$ref: '#/components/responses/401'}
         '403': {$ref: '#/components/responses/403'}
@@ -332,6 +356,190 @@ paths:
         '429': {$ref: '#/components/responses/429'}
         '500': {$ref: '#/components/responses/500'}
         '502': {$ref: '#/components/responses/502'}
+        '503': {$ref: '#/components/responses/503'}
+        '504': {$ref: '#/components/responses/504'}
+
+  /device-change/retrieve:
+    post:
+      tags: [Device change (extension)]
+      summary: Latest device (IMEI) change observed for a subscriber.
+      description: |
+        Vendor extension (1.2.0). sas-ecs asks the own HLR with MAP ANY-TIME-INTERROGATION
+        (TS 29.002 clause 8.11.1, requestedInfo imei, gsmSCF-Address allow-listed by the
+        operator) and keeps every IMEI an answer carries as (MSISDN, IMEI TAC+SNR, firstSeen,
+        lastSeen). IMEIs are compared on their first 14 digits (TAC + serial number), so a
+        software-version-only change is not a device change. The IMEI itself never leaves
+        sas-ecs. Backs CAMARA Device Swap.
+
+        Outcomes:
+        * 200 `latestDeviceChange`: a different device was seen before; the date is when the
+          current one was first seen.
+        * 200 `monitoredSince`: only the current device was ever seen, since then.
+        * 404 `NO_EVIDENCE`: the HLR answered without an IMEI, did not know the number, or
+          no history could be read.
+      operationId: RetrieveDeviceChange
+      x-required-scope: exposure:device-change
+      x-sas-stage-budget-ms: 2000
+      x-deviation:
+        - field: whole operation
+          3gpp: not defined (T8 CHANGE_OF_IMSI_IMEI_ASSOCIATION is a subscription event)
+          here: extension, one-shot
+          why: CAMARA Device Swap needs a date on request; no 3GPP API returns one.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XSasBudgetMs'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceChangeReq'
+            example: {afId: sas-camara, msisdn: '251911111111'}
+      responses:
+        '200':
+          description: The device history holds the current device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceChangeInfo'
+              examples:
+                changed:
+                  summary: The device changed; the current one was first seen at latestDeviceChange
+                  value:
+                    msisdn: '251911111111'
+                    latestDeviceChange: '2026-12-09T18:00:00Z'
+                    eventTime: '2026-12-10T06:00:00.390Z'
+                    evidenceSource: IMEI_HISTORY
+                monitored:
+                  summary: No device change observed since monitoredSince
+                  value:
+                    msisdn: '251911111111'
+                    monitoredSince: '2026-12-01T08:00:00Z'
+                    eventTime: '2026-12-10T06:00:00.390Z'
+                    evidenceSource: IMEI_HISTORY
+        '400': {$ref: '#/components/responses/400'}
+        '401': {$ref: '#/components/responses/401'}
+        '403': {$ref: '#/components/responses/403'}
+        '404':
+          description: '`NO_EVIDENCE` — no IMEI from the HLR; never read as "no device change".'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/ProblemDetails'}
+        '429': {$ref: '#/components/responses/429'}
+        '500': {$ref: '#/components/responses/500'}
+        '502': {$ref: '#/components/responses/502'}
+        '503': {$ref: '#/components/responses/503'}
+        '504': {$ref: '#/components/responses/504'}
+
+  /call-forwarding/retrieve:
+    post:
+      tags: [Call forwarding (extension)]
+      summary: Call-forwarding services the operator reports for a subscriber.
+      description: |
+        Vendor extension (1.2.0). sas-ecs asks the own HLR with MAP
+        ANY-TIME-SUBSCRIPTION-INTERROGATION (TS 29.002 clause 8.11.3), one question per
+        forwarding SS-Code (clause 17.7.5: cfu, cfb, cfnry, cfnrc); a service is active when
+        the A bit of its Ext-SS-Status is set (clause 17.7.1). One entry per service the HLR
+        reported; a service without an entry was not reported and is never "inactive". The
+        forwarded-to number never leaves sas-ecs. Backs CAMARA Call Forwarding Signal.
+      operationId: RetrieveCallForwarding
+      x-required-scope: exposure:call-forwarding
+      x-sas-stage-budget-ms: 2000
+      x-deviation:
+        - field: whole operation
+          3gpp: not defined
+          here: extension
+          why: CAMARA Call Forwarding Signal needs it; no 3GPP exposure API exists.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XSasBudgetMs'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CallForwardingReq'
+            example: {afId: sas-camara, msisdn: '251911111111'}
+      responses:
+        '200':
+          description: The services the HLR reported, at least one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallForwardingInfo'
+              example:
+                msisdn: '251911111111'
+                forwardings:
+                  - {type: UNCONDITIONAL, active: true}
+                  - {type: BUSY, active: false}
+                eventTime: '2026-12-10T06:00:00.390Z'
+                evidenceSource: MAP_ATSI
+        '400': {$ref: '#/components/responses/400'}
+        '401': {$ref: '#/components/responses/401'}
+        '403': {$ref: '#/components/responses/403'}
+        '404':
+          description: '`NO_EVIDENCE` — the HLR reported no forwarding service, or did not know the number.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/ProblemDetails'}
+        '429': {$ref: '#/components/responses/429'}
+        '500': {$ref: '#/components/responses/500'}
+        '502': {$ref: '#/components/responses/502'}
+        '503': {$ref: '#/components/responses/503'}
+        '504': {$ref: '#/components/responses/504'}
+
+  /subscription/retrieve:
+    post:
+      tags: [Subscription (extension)]
+      summary: Tenure and number assignment of a subscriber, from the subscription history.
+      description: |
+        Vendor extension (1.2.0). Answered from the configured subscription-history source
+        (`sas.ecs.subscription.source`): `lab` reads the lab subscriber table, `none` (the
+        production default until an operator BSS adapter exists) answers 404. No network
+        signal can derive these dates. Backs CAMARA KYC Tenure and Number Recycling.
+      operationId: RetrieveSubscription
+      x-required-scope: exposure:subscription
+      x-sas-stage-budget-ms: 200
+      x-deviation:
+        - field: whole operation
+          3gpp: not defined
+          here: extension
+          why: CAMARA KYC Tenure / Number Recycling need it; it is BSS data, not network data.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XSasBudgetMs'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionReq'
+            example: {afId: sas-camara, msisdn: '251911111111'}
+      responses:
+        '200':
+          description: The subscription record of the current holder.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionInfo'
+              example:
+                msisdn: '251911111111'
+                subscriberSince: '2024-01-15'
+                numberAssignedSince: '2025-03-01'
+                contractType: PAYM
+                evaluableFrom: '2023-01-01'
+                eventTime: '2026-12-10T06:00:00.390Z'
+                evidenceSource: LAB_SUBSCRIBER
+        '400': {$ref: '#/components/responses/400'}
+        '401': {$ref: '#/components/responses/401'}
+        '403': {$ref: '#/components/responses/403'}
+        '404':
+          description: '`NO_EVIDENCE` — no subscription source holds the number.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/ProblemDetails'}
+        '429': {$ref: '#/components/responses/429'}
+        '500': {$ref: '#/components/responses/500'}
         '503': {$ref: '#/components/responses/503'}
         '504': {$ref: '#/components/responses/504'}
 
@@ -430,6 +638,9 @@ components:
             exposure:ue-id: RetrieveUeId
             exposure:monitoring: CreateMonitoringEventSubscription (immediate report)
             exposure:sim-change: RetrieveSimChange
+            exposure:device-change: RetrieveDeviceChange
+            exposure:call-forwarding: RetrieveCallForwarding
+            exposure:subscription: RetrieveSubscription
             exposure:operator-token: RedeemOperatorToken
 
   parameters:
@@ -528,8 +739,9 @@ components:
     EvidenceSource:
       description: |
         Internal audit value — which source produced the answer. Open set; values in use:
-        GX, RADIUS, CGNAT_LOG, MAP_PSI, MAP_SAI, MAP_SEND_IMSI, HLR_SIM_DB, S6A_ULR,
-        SH_UDR, SWX_SAR. Never returned on a CAMARA response.
+        GX, RADIUS, CGNAT_LOG, MAP_ATI, MAP_ATSI, MAP_SEND_IMSI, IMSI_HISTORY, IMEI_HISTORY,
+        HLR_SIM_DB, S6A_ULR, SH_UDR, SWX_SAR, LAB_HLR, LAB_HSS, LAB_SUBSCRIBER. Never returned
+        on a CAMARA response.
       type: string
       pattern: '^[A-Z0-9_]{2,32}$'
 
@@ -646,29 +858,156 @@ components:
         latestSimChange:
           description: |
             When the SIM currently serving the MSISDN was bound to it: the latest SIM swap, or
-            the SIM activation when the SIM was never swapped. Present unless
-            `simAssociated` is `false`.
+            the SIM activation when the SIM was never swapped. Present in the first shape only.
           type: string
           format: date-time
         simAssociated:
           description: |
             `false`: the operator knows the number and no SIM was ever bound to it — there is
-            no `latestSimChange`. Absent or `true`: a SIM is bound, since `latestSimChange`.
+            neither `latestSimChange` nor `monitoredSince`. Absent or `true`: a SIM is bound.
           type: boolean
+        monitoredSince:
+          description: |
+            (1.2.0) A SIM is bound and no change was observed since this instant — when the
+            network-observed history first saw the current SIM. Present in the third shape only.
+          type: string
+          format: date-time
         eventTime:
           description: When sas-ecs obtained the evidence.
           type: string
           format: date-time
         evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
-      # Exactly one of the two shapes: a date, or the statement that there is no SIM.
-      if:
-        required: [simAssociated]
-        properties:
-          simAssociated: {const: false}
-      then:
-        not: {required: [latestSimChange]}
-      else:
-        required: [latestSimChange]
+      # Exactly one of three shapes: a date, the statement that there is no SIM, or the start
+      # of an observation that saw no change.
+      oneOf:
+        - required: [latestSimChange]
+          properties:
+            simAssociated: {const: true}
+          not: {required: [monitoredSince]}
+        - required: [simAssociated]
+          properties:
+            simAssociated: {const: false}
+          not:
+            anyOf:
+              - required: [latestSimChange]
+              - required: [monitoredSince]
+        - required: [monitoredSince]
+          properties:
+            simAssociated: {const: true}
+          not: {required: [latestSimChange]}
+      additionalProperties: false
+
+    DeviceChangeReq:
+      type: object
+      required: [afId, msisdn]
+      properties:
+        afId: {$ref: '#/components/schemas/AfId'}
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+      additionalProperties: false
+
+    DeviceChangeInfo:
+      description: The IMEI itself is never part of the answer.
+      type: object
+      required: [msisdn, eventTime, evidenceSource]
+      properties:
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        latestDeviceChange:
+          description: A different device (IMEI TAC+SNR) was seen before; when the current one was first seen.
+          type: string
+          format: date-time
+        monitoredSince:
+          description: Only the current device was ever seen, since this instant.
+          type: string
+          format: date-time
+        eventTime:
+          description: When sas-ecs obtained the evidence.
+          type: string
+          format: date-time
+        evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
+      oneOf:
+        - required: [latestDeviceChange]
+          not: {required: [monitoredSince]}
+        - required: [monitoredSince]
+          not: {required: [latestDeviceChange]}
+      additionalProperties: false
+
+    CallForwardingReq:
+      type: object
+      required: [afId, msisdn]
+      properties:
+        afId: {$ref: '#/components/schemas/AfId'}
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+      additionalProperties: false
+
+    CallForwarding:
+      description: One forwarding service the HLR reported; never the forwarded-to number.
+      type: object
+      required: [type, active]
+      properties:
+        type:
+          description: |
+            UNCONDITIONAL = cfu, BUSY = cfb, NO_REPLY = cfnry, NOT_REACHABLE = cfnrc
+            (TS 29.002 clause 17.7.5).
+          type: string
+          enum: [UNCONDITIONAL, BUSY, NO_REPLY, NOT_REACHABLE]
+        active:
+          description: The A bit of the service's Ext-SS-Status (TS 29.002 clause 17.7.1).
+          type: boolean
+      additionalProperties: false
+
+    CallForwardingInfo:
+      type: object
+      required: [msisdn, forwardings, eventTime, evidenceSource]
+      properties:
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        forwardings:
+          description: One entry per service the HLR reported; none reported is 404 NO_EVIDENCE.
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/CallForwarding'}
+        eventTime:
+          description: When sas-ecs obtained the evidence.
+          type: string
+          format: date-time
+        evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
+      additionalProperties: false
+
+    SubscriptionReq:
+      type: object
+      required: [afId, msisdn]
+      properties:
+        afId: {$ref: '#/components/schemas/AfId'}
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+      additionalProperties: false
+
+    SubscriptionInfo:
+      type: object
+      required: [msisdn, subscriberSince, numberAssignedSince, evaluableFrom, eventTime, evidenceSource]
+      properties:
+        msisdn: {$ref: '#/components/schemas/Msisdn'}
+        subscriberSince:
+          description: Since when the current holder is a subscriber (tenure; resets on porting).
+          type: string
+          format: date
+        numberAssignedSince:
+          description: Since when the number is assigned to the current holder (number recycling).
+          type: string
+          format: date
+        contractType:
+          description: The contract of the current holder, when the source knows it.
+          type: string
+          enum: [PAYG, PAYM, BUSINESS]
+        evaluableFrom:
+          description: Start of the window the operator can evaluate (data retention); earlier dates are out of range.
+          type: string
+          format: date
+        eventTime:
+          description: When sas-ecs obtained the evidence.
+          type: string
+          format: date-time
+        evidenceSource: {$ref: '#/components/schemas/EvidenceSource'}
       additionalProperties: false
 
     OperatorTokenRedeemReq:

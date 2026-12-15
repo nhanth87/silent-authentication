@@ -39,7 +39,7 @@ to "which MSISDN does IP `A.B.C.D:port` currently belong to".
 | Question | Who answers |
 |---------|-----------|
 | Which MSISDN owns cellular IP `A.B.C.D:port` right now? | **PGW / GGSN session** (Gi/SGi accounting) or **PCRF Gx/Sd** or **CGNAT log** → **Resolver** layer |
-| Is that MSISDN still alive / not SIM-swapped? | **MAP** (PSI/SAI, no ATI) or **Diameter** (S6a ULR/ULA + read-only Sh UDR) → **Verifier** layer |
+| Is that MSISDN still alive / not SIM-swapped? | **MAP** (ATI to the own HLR from the allow-listed gsmSCF + SendIMSI history; no PSI to the HLR, no SAI) or **Diameter** (S6a ULR/ULA + read-only Sh UDR) → **Verifier** layer |
 
 The service is therefore always **two layers**, not one:
 
@@ -56,7 +56,7 @@ share one public IPv4; only the 5-tuple + point in time can tell them apart prec
 
 | Method | Root of trust | Needs cellular data? | Resolver | Verifier |
 |-------------|---------------|--------------------|----------|----------|
-| **IP-match** | PGW IP↔MSISDN + MAP/Diameter | **Yes** | PGW/GGSN, PCRF Gx/Sd, CGNAT log | 2G/3G: MAP (PSI/SAI) · 4G/5G: S6a ULR/ULA + Sh UDR |
+| **IP-match** | PGW IP↔MSISDN + MAP/Diameter | **Yes** | PGW/GGSN, PCRF Gx/Sd, CGNAT log | 2G/3G: MAP (ATI + SendIMSI history) · 4G/5G: S6a ULR/ULA + Sh UDR |
 | **SIM / TS.43 EAP-AKA** | SIM credential | **No** (Wi-Fi + browser OK) | — (token issued by 3GPP AAA) | SWm/SWx (EAP-AKA) → HSS |
 
 > **Correcting a common and wrong claim:** *"silent auth always needs cellular"* is **wrong
@@ -102,7 +102,7 @@ sequenceDiagram
     SAS->>RES: resolve(srcIp, srcPort, ts)
     RES-->>SAS: MSISDN + IMSI + bearerAge
     SAS->>VER: verify(MSISDN/IMSI)
-    VER->>HSS: PSI/SAI (2G/3G) or ULR/ULA + read-only Sh UDR (4G/5G)
+    VER->>HSS: ATI + SendIMSI (2G/3G) or ULR/ULA + read-only Sh UDR (4G/5G)
     HSS-->>VER: subscriberState, VLR/MME, lastUpdate
     VER-->>SAS: {reachable, notSimSwapped, locationPlausible}
     SAS->>SAS: Policy score
@@ -186,7 +186,7 @@ Assurance (sketch):
 
 ```
 score =  w1 * ipBindingFresh(bearerAge)      // PGW binding age < N seconds
-       + w2 * subscriberReachable            // PSI (2G/3G) / ULR (4G/5G) reports attached
+       + w2 * subscriberReachable            // ATI (2G/3G) / ULR (4G/5G) reports attached
        + w3 * notSimSwapped(lastImsiChange)  // > swapCooldown
        + w4 * locationPlausible              // VLR/MME vs expected region
 APPROVE if score >= threshold AND (resolved == claimed when claimed is present)
@@ -199,7 +199,7 @@ Timeout (SAS is the dialog anchor; it does not let the HSS hang the app):
 | Layer | Budget | On expiry |
 |------|--------|-------------|
 | Resolver lookup | 300 ms | FALLBACK |
-| MAP dialog (PSI/ATI) | 2 s (TC dialog timer) | `abort()` dialog, FALLBACK |
+| MAP dialog (ATI) | 2 s (TC dialog timer) | `abort()` dialog, FALLBACK |
 | Diameter (S6a ULR/ULA + Sh UDR) | 2 s | FALLBACK |
 | Total SAS | 3 s | bank shows normal login |
 
@@ -223,9 +223,10 @@ Timeout (SAS is the dialog anchor; it does not let the HSS hang the app):
 
 | Access | Message | Purpose | FS category |
 |--------|---------|---------|-------------|
-| 2G/3G | **PSI** ProvideSubscriberInfo | subscriber state + location, intra-net | Cat 2.1 |
+| 2G/3G | **ATI** AnyTimeInterrogation | subscriber state + location + IMEI, own HLR, allow-listed gsmSCF | intra-net only (Cat 1 on interconnect) |
 | 2G/3G | **ATI** AnyTimeInterrogation | any-time (intra-net ONLY) | Cat 1 on interconnect |
-| 2G/3G | **SAI** SendAuthenticationInfo | auth vectors / SIM-swap freshness | Cat 3.2 |
+| 2G/3G | **SendIMSI** | MSISDN→IMSI history: SIM-swap freshness | O&M (SSN 3) |
+| 2G/3G | **SAI** SendAuthenticationInfo | auth vectors for `POST /ts43` only, never on verify | Cat 3.2 |
 | 4G/5G | **ULR/ULA** (S6a) | attachment liveness + subscriber status (own HSS) | FS.19 |
 | 4G/5G | **Sh UDR/SNR** (read-only) | read subscriber data → SIM-swap freshness | TS 29.328/29.329 |
 | Wi-Fi (TS.43) | **MAR/MAA, SAR/SAA** (SWx) | EAP-AKA auth vector + profile | TS 33.402 |
@@ -298,7 +299,7 @@ Two documentation "tracks" (per the r3.2 analysis):
 | "Response `{devicePhoneNumberVerified, matchScore}`" | CAMARA NV v2.1.0 returns only `{devicePhoneNumberVerified: bool}`. There is no `matchScore`. |
 | "Data is mandatory; on Wi-Fi switch to cellular" | True for **IP-match**. But **TS.43 EAP-AKA** runs over **Wi-Fi + browser** without cellular. |
 | "Flow A uses S6a/**Nzh**, flow B uses **STa/Rx**/**IPDR** to look up CGNAT" | LTE Verifier = **S6a ULR/ULA + Sh UDR**; CGNAT lookup = **CGNAT log** (Resolver layer). TS.43 = **SWm/SWx** (operator). `Nzh`/`STa/Rx`/`IPDR` are incorrect details for this flow. |
-| "Check SIM swap via S6a/Nzh in the same query round" | SIM-swap freshness comes from **SAI** (MAP) / **Sh UDR** (4G/5G, read-only) comparing `lastUpdate` against the request time — not via Stx, no AIR. |
+| "Check SIM swap via S6a/Nzh in the same query round" | SIM-swap freshness comes from the **SendIMSI history** (MAP) / **Sh UDR** (4G/5G, read-only) comparing `lastUpdate` against the request time — not via Stx, no AIR. |
 | "App calls EAP-AKA directly to the AAA; SAS exchanges the token over SWx" | App → (TS.43 ECS / EAP relay) → AAA → HSS (SWx); SAS calls the operator's **REST CAMARA NV** to exchange the token, it does not open an SWx dialog itself. |
 
 ---
@@ -310,7 +311,7 @@ Two documentation "tracks" (per the r3.2 analysis):
       a local AGPL fork of corsac-diameter; lab peer `sas-diameter-testapp`.
 - [ ] Assurance weights + threshold per risk class.
 - [x] CAMARA NV **Java adapter** over SAS `/verify` (`sas-host/`, see `docs/research/camara/nv-flow-analysis.md` §F for the conformance level).
-- [x] **P2 real MAP transport** — `Jss7MapVerifierBackend` (jSS7) PSI + SAI, no ATI.
+- [x] **P2 real MAP transport** — `Jss7MapVerifierBackend` (jSS7) ATI to the own HLR (allow-listed gsmSCF), no PSI to the HLR, no SAI on verify (2026-12-10).
 - [x] **Cellular bearer login in the UE SDK** — `accessTech` + `X-Sas-Access-Tech` + `CellularRequirement` (see `docs/design/cellular-bearer-login.md`).
 - [x] Production hardening HTTP `/verify` (`application-prod.properties`; see `docs/result_p1_reaudit.md`).
 - [ ] Post-CGNAT `srcPort` discovery (the device cannot read the NATed port — `sas-host/TODO.md` P-H8).
@@ -348,7 +349,7 @@ sas-core (parent aggregator, et.restlink:sas-core)
 
 standalone (built separately, NOT in the reactor):
  ├─ sas-diameter-testapp simulator — HSS + 3GPP AAA + PCRF(Gx) over Diameter (corsac)
- └─ sas-jss7-testapp     simulator — HLR over SS7 MAP (jSS7), PSI/SAI peer for 2G/3G
+ └─ sas-jss7-testapp     simulator — HLR over SS7 MAP (jSS7), ATI/ATSI/SendIMSI/SAI peer for 2G/3G
 ```
 
 ### 14.2 Each module
@@ -359,7 +360,7 @@ standalone (built separately, NOT in the reactor):
 | **sas-entitlement** | library | sas-api | Operator-side Entitlement Server for the TS.43 / Wi-Fi track: `/entitlement/issue`, `/entitlement/exchange`, `/entitlement/status`, single-use operator token, attestation check. Its tokens feed the `operatortoken:` branch of sas-api's `/verify`. |
 | **sas-host** | runnable Quarkus app | sas-api, sas-entitlement, micro-jainslee, jSS7, corsac Diameter | assembles everything into the micro-jainslee container: `SasBootstrap` (the only seam), `VerifySbb`, `VerificationFsm`, and the Resolver / MAP / S6a / SWx Resource Adaptors (+ real transport backends), plus the admin dashboard, CDR, tenants and persistence. |
 | **sas-diameter-testapp** | standalone simulator | corsac diameter | plays the operator's HSS + 3GPP AAA + PCRF(Gx) on S6a / SWx / Gx to run the local loop. |
-| **sas-jss7-testapp** | standalone simulator | jSS7 map | plays the operator's HLR over SS7 MAP (PSI/SAI) for 2G/3G verify. |
+| **sas-jss7-testapp** | standalone simulator | jSS7 map | plays the operator's HLR over SS7 MAP (ATI from an allow-listed gsmSCF, ATSI, SendIMSI; SAI for TS.43) for 2G/3G verify; leaves PSI unanswered like a real HLR. |
 
 ### 14.3 Container seam (H24)
 
@@ -383,7 +384,7 @@ Bank BE  ──POST /number-verification/v2/verify──► sas-api VerifyResour
    ──► sas-host VerifySbb (inside the container)
          RESOLVING → Resolver RA   (backend InMemory / CgnatLog / PcrfSd / Radius)
          VERIFYING → S6a Verifier RA (corsac) ──SCTP──► sas-diameter-testapp (S6a: ULR/ULA; SIM-swap = Sh UDR, open)
-                     MAP Verifier RA  (jSS7)   ──SCTP──► sas-jss7-testapp      (PSI/SAI, 2G/3G)
+                     MAP Verifier RA  (jSS7)   ──SCTP──► sas-jss7-testapp      (ATI/SendIMSI, 2G/3G)
          SCORING  → VerificationFsm (weighted assurance, fail-closed)
    ◄── { devicePhoneNumberVerified: bool }
 ```

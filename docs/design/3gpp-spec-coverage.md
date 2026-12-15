@@ -25,9 +25,10 @@ Specs in scope (100% of the SAS signalling surface):
 | SAS stage | Question | 2G/3G (TS 29.002) | 4G/5G (TS 29.272) | Wi-Fi (33.402/29.273) |
 |-----------|----------|--------------------|--------------------|------------------------|
 | Resolver hand-off | Which MSISDN owns IP:port:ts? | (PGW/GGSN binding, not MAP) | (PGW S6b/PCRF, not Diameter) | S6b/STa binding |
-| Verifier — reachable | Attached and reachable? | `provideSubscriberInfo` (PSI, **70**) | ULR/ULA (**316**), PUR/PUA (**321**) | SWx attr-check |
-| Verifier — forced reachable | Any-time state? | `anyTimeInterrogation` (ATI, **71**) — **intra-net only** | — | — |
-| Verifier — fresh | Credential not SIM-swapped? | `sendAuthenticationInfo` (SAI, **56**) | **Sh UDR/SNR** (TS 29.328/29.329, read-only) | EAP-AKA AV (SWx) |
+| Verifier — reachable | Attached and reachable? | `anyTimeInterrogation` (ATI, **71**) to the **own** HLR from the allow-listed gsmSCF (§8.11.1.3); PSI (**70**) is an HLR→VLR operation (§8.11.2.1) and is not used | ULR/ULA (**316**), PUR/PUA (**321**) | SWx attr-check |
+| Verifier — fresh | Credential not SIM-swapped? | `sendIMSI` (**58**) answers kept as an MSISDN→IMSI history (§9.2.1); no SAI (it consumes vectors) | **Sh UDR/SNR** (TS 29.328/29.329, read-only) | EAP-AKA AV (SWx) |
+| Device change | Same handset? | ATI `requestedInfo.imei` (v3, Rel-5 CR 408) kept as an MSISDN→IMEI history (TAC+SNR) | Sh IMEISV (Data-Reference 34) | — |
+| Call forwarding | Calls diverted? | `anyTimeSubscriptionInterrogation` (ATSI, **62**), `requestedSS-Info` (§8.11.3) | — | — |
 | Verifier — location | VLR/MME agrees with IP geo? | `requestedInfo.locationInformation*` | ULR location info | (n/a) |
 | Fallback OTP route | Where does SMS OTP route? | `sendRoutingInfoForSM` (SRI-SM, **45**) | **SGd** (TS 29.338, via DEA) | Nsms/SMSF |
 | Anti-takeover | New serving node appeared? | `cancelLocation` (**3**), `updateLocation` (**2**) | CLR/CLA (**317**) | — |
@@ -36,18 +37,19 @@ Specs in scope (100% of the SAS signalling surface):
 
 | Question | 3GPP op/command | What the spec returns | SAS scoring input |
 |----------|-----------------|-----------------------|-------------------|
-| Reachable | TS 29.002 PSI (`provideSubscriberInfo`) | `subscriberState`, `locationInformation*` | `attached/pdp-active + reachable` → "live" |
+| Reachable | TS 29.002 ATI (`anyTimeInterrogation`) to the own HLR | `subscriberState`, `locationInformation*`, `imei` | `assumedIdle/camelBusy` → "live" |
 | Reachable | TS 29.272 ULR/ULA + PUR/PUA | serving MME registration; `PUR` ⇒ purged | purged ⇒ FALLBACK |
 | Reachable (Wi-Fi) | TS 33.402 SWx / 29.273 | EAP-AKA AV + subscription | entitlement ⇒ "live" (no cellular) |
-| Fresh | TS 29.002 SAI (`sendAuthenticationInfo`) | `authenticationSetList` / `eps-AuthenticationSetList` | last-seen vector set vs new set |
+| Fresh | TS 29.002 SendIMSI (`sendIMSI`) | the IMSI serving the MSISDN | a different IMSI than the history's ⇒ SIM change, with its first-seen time |
 | Fresh | TS 29.328/29.329 Sh UDR/SNR | read-only IMSI-change age / binding | IMSI-change age < cooldown ⇒ swap |
 | Fresh (Wi-Fi) | TS 33.402 EAP-AKA | AV sync/resync | sync-failure ⇒ FALLBACK |
-| Location | TS 29.002 PSI `locationInformation*` | VLR/SGSN/MME/EPS/5GS location | compare vs Resolver IP-geo window |
+| Location | TS 29.002 ATI `locationInformation*` | VLR/SGSN/MME/EPS/5GS location | compare vs Resolver IP-geo window |
 
 ## 3. Hard rules carried into every gate (must not regress)
 
 - **No interconnect ATI** — TS 29.002 `anyTimeInterrogation` is FS.11 Category 1; the
-  Verifier probes the **own** HLR only. Prefer PSI (Cat 2.1).
+  Verifier probes the **own** HLR only, with ATI from the gsmSCF the operator allow-lists
+  (owner decision 2026-12-10; TS 29.002 §8.11.1.3). PSI is not sent to the HLR (§8.11.2.1).
 - **Fail-closed** — absent `subscriberState` / vectors / `PUR` ⇒ FALLBACK, never soft-approve.
 - **One dialog per stage** — bounded TCAP dialog / Diameter transaction; timeout ⇒ `abort()`.
 - **Point-in-time** — treat state as a snapshot at `ts`; CGNAT needs IP+port+ts.

@@ -1,5 +1,14 @@
 # 3GPP TS 29.002 — Mobile Application Part (MAP) for Silent Auth
 
+> **Correction (2026-12-10).** TS 29.002 V19.1.0 §8.11.2.1: MAP-PROVIDE-SUBSCRIBER-INFO
+> requests information **from the VLR, SGSN or MME**; the HLR *sends* PSI and does not answer
+> it. The node an operator-side service asks is the HLR, with **ATI** (§8.11.1) as a gsmSCF the
+> HLR allow-lists (§8.11.1.3). The SAS verifier now sends ATI to the own HLR and keeps PSI and
+> SAI off the verify path; SIM change comes from the SendIMSI (§9.2.1) history, device change
+> from the ATI IMEI (v3 context, Rel-5 CR 408). Tables below that name PSI as the HLR query
+> describe the earlier design.
+
+
 Reference notes for the **SS7 / MAP** side of the silent-authentication stack — the
 **Verifier** stage that turns an `IP:port:ts`-resolved MSISDN/IMSI into an assurance signal
 (live, not SIM-swapped, location plausible). Extracted 2026-08-19 from the normative spec.

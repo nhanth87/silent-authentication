@@ -17,7 +17,13 @@ import et.restlink.sas.subscriber.dto.MonitoringEventReports;
 import et.restlink.sas.subscriber.dto.MonitoringEventSubscription;
 import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
 import et.restlink.sas.subscriber.dto.ProblemDetails;
+import et.restlink.sas.subscriber.dto.CallForwardingInfo;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriberVerificationResult;
 import et.restlink.sas.subscriber.dto.UeIdInfo;
@@ -91,6 +97,24 @@ public final class ExposureClient implements SubscriberService {
     public CompletableFuture<ExposureOutcome<SimChangeInfo>> retrieveSimChange(
             ExposureContext ctx, SimChangeReq req) {
         return post(ExposureApi.SIM_CHANGE_PATH, ctx, req, SimChangeInfo.class);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<DeviceChangeInfo>> retrieveDeviceChange(
+            ExposureContext ctx, DeviceChangeReq req) {
+        return post(ExposureApi.DEVICE_CHANGE_PATH, ctx, req, DeviceChangeInfo.class);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<CallForwardingInfo>> retrieveCallForwarding(
+            ExposureContext ctx, CallForwardingReq req) {
+        return post(ExposureApi.CALL_FORWARDING_PATH, ctx, req, CallForwardingInfo.class);
+    }
+
+    @Override
+    public CompletableFuture<ExposureOutcome<SubscriptionInfo>> retrieveSubscription(
+            ExposureContext ctx, SubscriptionReq req) {
+        return post(ExposureApi.SUBSCRIPTION_PATH, ctx, req, SubscriptionInfo.class);
     }
 
     @Override

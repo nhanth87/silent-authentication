@@ -86,6 +86,13 @@ public final class SimState {
     private final Map<String, Subscriber> byImsi = new LinkedHashMap<>();
     private final Map<String, String> msisdnToImsi = new LinkedHashMap<>();
     private final Map<String, AkaAuthCentre> aucByImsi = new LinkedHashMap<>();
+    /** The handset each number is in, as the VLR would report it (IMEI or IMEISV digits). */
+    private final Map<String, String> imeiByMsisdn = new LinkedHashMap<>();
+    /** Active forwarding services per number, by SS-Code (TS 29.002 MAP-SS-Code). */
+    private final Map<String, java.util.Set<Integer>> forwardingByMsisdn = new LinkedHashMap<>();
+
+    /** The default handset of a lab subscriber: an IMEI with a valid Luhn digit (TS 23.003 clause 6.2.1). */
+    public static final String DEFAULT_IMEI = "356938035643809";
     private int issued;
 
     public SimState() {
@@ -168,6 +175,49 @@ public final class SimState {
         return key == null ? Optional.empty() : Optional.ofNullable(byImsi.get(key));
     }
 
+    /** The handset the number is in now; the default lab IMEI until a test changes it. */
+    public synchronized String imei(String msisdn) {
+        return imeiByMsisdn.getOrDefault(digits(msisdn), DEFAULT_IMEI);
+    }
+
+    /** A device swap (or, with the same first 14 digits, only a new software version). */
+    public synchronized void setImei(String msisdn, String imei) {
+        if (imei == null || !imei.matches("[0-9]{15,16}")) {
+            throw new IllegalArgumentException("imei must be 15 (IMEI) or 16 (IMEISV) digits");
+        }
+        imeiByMsisdn.put(digits(msisdn), imei);
+    }
+
+    /** Whether the forwarding service {@code ssCode} is active for the number. */
+    public synchronized boolean forwardingActive(String msisdn, int ssCode) {
+        return forwardingByMsisdn.getOrDefault(digits(msisdn), java.util.Set.of()).contains(ssCode);
+    }
+
+    public synchronized void setForwarding(String msisdn, int ssCode, boolean active) {
+        java.util.Set<Integer> set = new java.util.TreeSet<>(
+                forwardingByMsisdn.getOrDefault(digits(msisdn), java.util.Set.of()));
+        if (active) {
+            set.add(ssCode);
+        } else {
+            set.remove(ssCode);
+        }
+        forwardingByMsisdn.put(digits(msisdn), java.util.Set.copyOf(set));
+    }
+
+    /**
+     * A SIM swap: the number moves to a new SIM with a new IMSI (default lab K/OPc). The old
+     * SIM stays known by its IMSI but no longer answers SendIMSI for the number.
+     */
+    public synchronized Subscriber swapSim(String msisdn, String newImsi) {
+        if (newImsi == null || !newImsi.matches("[0-9]{6,15}")) {
+            throw new IllegalArgumentException("imsi must be 6 to 15 digits");
+        }
+        Subscriber old = byMsisdn(digits(msisdn)).orElseThrow(
+                () -> new IllegalArgumentException("unknown msisdn"));
+        Subscriber fresh = add(newImsi, old.msisdn());
+        return fresh == null ? byImsi(newImsi).orElseThrow() : fresh;
+    }
+
     public synchronized List<Subscriber> all() {
         return List.copyOf(byImsi.values());
     }
@@ -211,6 +261,8 @@ public final class SimState {
         byImsi.clear();
         msisdnToImsi.clear();
         aucByImsi.clear();
+        imeiByMsisdn.clear();
+        forwardingByMsisdn.clear();
         issued = 0;
         add(DEFAULT_IMSI, DEFAULT_MSISDN);
     }

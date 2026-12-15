@@ -69,9 +69,10 @@ class SubscriberSbbTest {
         sent.clear();
     }
 
-    private SubscriberSbb sbb(boolean mapNeedsImsi) {
+    /** @param liveMap the MAP verifier is the live ATI backend (evidence label MAP_ATI) */
+    private SubscriberSbb sbb(boolean liveMap) {
         return new SubscriberSbb(coordinator, new SubscriberSbb.Sources("LAB_RESOLVER", false,
-                mapNeedsImsi, mapNeedsImsi ? "MAP_PSI" : "LAB_HLR", "LAB_HSS",
+                liveMap ? "MAP_ATI" : "LAB_HLR", "LAB_HSS",
                 msisdn -> simChange.latest(msisdn)), null);
     }
 
@@ -205,33 +206,46 @@ class SubscriberSbbTest {
         assertEquals("NETWORK_ERROR", run(sbb, Operation.MONITORING, monitoring("251900000000"), 2500).cause());
     }
 
+    /**
+     * Live MAP: one ATI by MSISDN, no SendIMSI first (ATI needs no IMSI, TS 29.002 clause
+     * 17.7.8 SubscriberIdentity); the HLR's unknownSubscriber is SUBSCRIBER_NOT_FOUND.
+     */
     @Test
-    void liveMapAsksSendImsiFirstAndStopsWhenTheHlrDoesNotKnowTheNumber() throws Exception {
+    void liveMapAsksTheHlrByNumberWithoutSendImsiFirst() throws Exception {
         SubscriberSbb sbb = sbb(true);
-        bind(sbb, "bindingRa", cmd -> ((LookupBindingCommand) cmd).reply()
-                .complete(SubscriberBinding.unresolved(null, "map-smi")));
-        bind(sbb, "mapVerifierRa", labMap());
-        assertEquals("SUBSCRIBER_NOT_FOUND",
-                run(sbb, Operation.MONITORING, monitoring("251900000000"), 2500).cause());
-        assertTrue(sent.isEmpty(), "no PSI without an IMSI");
-    }
-
-    @Test
-    void liveMapUsesTheImsiTheHlrConfirmed() throws Exception {
-        SubscriberSbb sbb = sbb(true);
-        List<String> asked = new ArrayList<>();
-        bind(sbb, "bindingRa", cmd -> {
-            LookupBindingCommand l = (LookupBindingCommand) cmd;
-            asked.add(l.claimedMsisdn());
-            l.reply().complete(SubscriberBinding.resolved("655010000000001", l.claimedMsisdn(), "map-smi"));
-        });
+        List<OutboundCommand> binding = new ArrayList<>();
+        bind(sbb, "bindingRa", binding::add);
         bind(sbb, "mapVerifierRa", labMap());
         ExposureOutcome<MonitoringEventReports> out =
                 run(sbb, Operation.MONITORING, monitoring("251911111111"), 2500);
         assertTrue(out.ok(), String.valueOf(out.problem()));
-        assertEquals(List.of("+251911111111"), asked);
-        assertEquals("655010000000001", ((MapVerifyCommand) sent.get(0)).imsi());
-        assertEquals("MAP_PSI", out.value().evidenceSource());
+        assertTrue(binding.isEmpty(), "no SendIMSI on the monitoring path");
+        MapVerifyCommand ati = (MapVerifyCommand) sent.get(0);
+        assertEquals("+251911111111", ati.msisdn());
+        assertNull(ati.imsi());
+        assertEquals("MAP_ATI", out.value().evidenceSource());
+    }
+
+    @Test
+    void theHlrsUnknownSubscriberIsSubscriberNotFound() throws Exception {
+        SubscriberSbb sbb = sbb(true);
+        bind(sbb, "mapVerifierRa", cmd -> ((MapVerifyCommand) cmd).reply().complete(
+                et.restlink.sas.ras.mapverifier.AtiResult.refused(
+                        et.restlink.sas.ras.mapverifier.MapUserError.UNKNOWN_SUBSCRIBER).toEvidence()));
+        assertEquals("SUBSCRIBER_NOT_FOUND",
+                run(sbb, Operation.MONITORING, monitoring("251900000000"), 2500).cause());
+    }
+
+    @Test
+    void theHlrsGsmScfScreeningIsANetworkErrorThatSaysSo() throws Exception {
+        SubscriberSbb sbb = sbb(true);
+        bind(sbb, "mapVerifierRa", cmd -> ((MapVerifyCommand) cmd).reply().complete(
+                et.restlink.sas.ras.mapverifier.AtiResult.refused(
+                        et.restlink.sas.ras.mapverifier.MapUserError.ATI_NOT_ALLOWED).toEvidence()));
+        ExposureOutcome<MonitoringEventReports> out =
+                run(sbb, Operation.MONITORING, monitoring("251911111111"), 2500);
+        assertEquals("NETWORK_ERROR", out.cause());
+        assertTrue(out.problem().detail().contains("gsmSCF"), out.problem().detail());
     }
 
     @Test

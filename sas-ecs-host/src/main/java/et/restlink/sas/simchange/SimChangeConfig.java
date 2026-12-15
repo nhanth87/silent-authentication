@@ -31,6 +31,11 @@ public class SimChangeConfig {
 
     public static final String SOURCE_LAB = "lab";
     public static final String SOURCE_TEST_RANDOM = "test-random";
+    /**
+     * The network-observed MSISDN→IMSI history (MAP SendIMSI, TS 29.002 clause 9.2.1): asked
+     * after the operator's SIM records, never before them.
+     */
+    public static final String SOURCE_IMSI_HISTORY = "imsi-history";
 
     @ConfigProperty(name = SOURCE, defaultValue = SOURCE_LAB)
     String source;
@@ -73,12 +78,37 @@ public class SimChangeConfig {
         return source == null ? "" : source.trim().toLowerCase(Locale.ROOT);
     }
 
-    /** @throws IllegalStateException naming the offending property */
+    /**
+     * The source order, trimmed and lower-cased, as written: {@code lab}, {@code test-random},
+     * {@code imsi-history} or {@code lab,imsi-history}. Not checked here; see {@link #check}.
+     */
+    public static java.util.List<String> order(String source) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String part : (source == null ? "" : source).split(",", -1)) {
+            out.add(normalize(part));
+        }
+        return java.util.List.copyOf(out);
+    }
+
+    /**
+     * Accepted orders: {@code lab}; {@code test-random} (alone: fabricated data is never mixed
+     * with evidence); {@code imsi-history}; {@code lab,imsi-history}. The history is always
+     * last, so it never hides the operator's own SIM records.
+     *
+     * @throws IllegalStateException naming the offending property
+     */
     public static void check(String source, double swappedRatio, int recentHours, int oldDays) {
-        String normalized = normalize(source);
-        if (!SOURCE_LAB.equals(normalized) && !SOURCE_TEST_RANDOM.equals(normalized)) {
-            throw new IllegalStateException(SOURCE + "='" + source + "' is not a SIM-change source: "
-                    + "use " + SOURCE_LAB + " or " + SOURCE_TEST_RANDOM + " (test deployments only)");
+        java.util.List<String> order = order(source);
+        boolean valid = switch (order.size()) {
+            case 1 -> SOURCE_LAB.equals(order.get(0)) || SOURCE_TEST_RANDOM.equals(order.get(0))
+                    || SOURCE_IMSI_HISTORY.equals(order.get(0));
+            case 2 -> SOURCE_LAB.equals(order.get(0)) && SOURCE_IMSI_HISTORY.equals(order.get(1));
+            default -> false;
+        };
+        if (!valid) {
+            throw new IllegalStateException(SOURCE + "='" + source + "' is not a SIM-change source order: use "
+                    + SOURCE_LAB + ", " + SOURCE_IMSI_HISTORY + ", " + SOURCE_LAB + "," + SOURCE_IMSI_HISTORY
+                    + " or " + SOURCE_TEST_RANDOM + " (test deployments only, alone)");
         }
         // Written so that NaN is refused as well.
         if (!(swappedRatio >= 0.0 && swappedRatio <= 1.0)) {

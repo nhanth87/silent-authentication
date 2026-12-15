@@ -27,7 +27,15 @@ import et.restlink.sas.model.VerificationEvidence;
 import et.restlink.sas.ras.binding.SubscriberBinding;
 import et.restlink.sas.ras.binding.command.AbortBindingCommand;
 import et.restlink.sas.ras.binding.command.LookupBindingCommand;
+import et.restlink.sas.history.IdentityHistory;
+import et.restlink.sas.ras.mapverifier.AtiResult;
+import et.restlink.sas.ras.mapverifier.ForwardingResult;
+import et.restlink.sas.ras.mapverifier.ForwardingType;
+import et.restlink.sas.ras.mapverifier.MapOutcome;
+import et.restlink.sas.ras.mapverifier.MapUserError;
 import et.restlink.sas.ras.mapverifier.command.AbortMapCommand;
+import et.restlink.sas.ras.mapverifier.command.MapForwardingCommand;
+import et.restlink.sas.ras.mapverifier.command.MapInterrogateCommand;
 import et.restlink.sas.ras.mapverifier.command.MapVerifyCommand;
 import et.restlink.sas.ras.resolver.command.ResolveCommand;
 import et.restlink.sas.ras.s6averifier.command.AbortS6aCommand;
@@ -36,6 +44,11 @@ import et.restlink.sas.subscriber.ExposureApi;
 import et.restlink.sas.subscriber.ExposureCause;
 import et.restlink.sas.subscriber.ExposureContext;
 import et.restlink.sas.subscriber.ExposureOutcome;
+import et.restlink.sas.subscriber.dto.CallForwarding;
+import et.restlink.sas.subscriber.dto.CallForwardingInfo;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.LocationInfo;
 import et.restlink.sas.subscriber.dto.MonitoringEventReport;
 import et.restlink.sas.subscriber.dto.MonitoringEventReports;
@@ -45,6 +58,9 @@ import et.restlink.sas.subscriber.dto.PlmnId;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriberVerificationResult;
+import et.restlink.sas.subscriber.dto.SubscriptionInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
+import et.restlink.sas.subscription.SubscriptionSource;
 import et.restlink.sas.subscriber.dto.UeIdInfo;
 import et.restlink.sas.subscriber.dto.UeIdReq;
 
@@ -55,6 +71,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -66,12 +83,15 @@ import java.util.concurrent.TimeoutException;
  * exposure operations from the operator adapter RAs, and decides the data source itself.
  *
  * <pre>
- *   UE ID        resolver-ra (Gx/Sd · RADIUS · CGNAT; lab: in-memory)        300 ms
- *   monitoring   [subscriber-binding-ra SendIMSI, real MAP only] → map-verifier-ra PSI
- *                or s6a-verifier-ra ULR + Sh UDR                             2 s
- *   SIM change   configured evidence source (lab backends; none on live transports yet):
- *                a bound SIM and since when, or "no SIM was ever bound", or NO_EVIDENCE
- *   redeem       OperatorTokenRedemption (own key, own ledger) — no signalling
+ *   UE ID          resolver-ra (Gx/Sd · RADIUS · CGNAT; lab: in-memory)        300 ms
+ *   monitoring     map-verifier-ra ATI to the own HLR (gsmSCF, by MSISDN)
+ *                  or s6a-verifier-ra ULR + Sh UDR                             2 s
+ *   SIM change     configured source order: operator SIM records (lab table), then
+ *                  imsi-history = subscriber-binding-ra SendIMSI + the IMSI history  2 s
+ *   device change  map-verifier-ra ATI (imei) + the IMEI history (TAC+SNR)      2 s
+ *   forwarding     map-verifier-ra ATSI, one per forwarding SS-Code             2 s
+ *   subscription   subscription-history source (lab table | none) — no signalling
+ *   redeem         OperatorTokenRedemption (own key, own ledger) — no signalling
  * </pre>
  *
  * <p>Every stage waits at most {@code min(stage budget, caller budget)} and aborts its
@@ -116,15 +136,35 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
     /**
      * How this ECS reaches the subscriber, fixed at bootstrap.
      *
-     * @param resolverSource  evidenceSource label of the resolver (GX, RADIUS, CGNAT_LOG, LAB_RESOLVER)
+     * @param resolverSource   evidenceSource label of the resolver (GX, RADIUS, CGNAT_LOG, LAB_RESOLVER)
      * @param monitoringViaS6a answer monitoring from S6a instead of MAP
-     * @param mapNeedsImsi    the MAP verifier is live and needs the IMSI (SendIMSI first)
-     * @param mapSource       evidenceSource label of the MAP verifier
-     * @param s6aSource       evidenceSource label of the S6a verifier
+     * @param mapSource        evidenceSource label of the MAP verifier (MAP_ATI live, LAB_HLR lab)
+     * @param s6aSource        evidenceSource label of the S6a verifier
+     * @param simChange        the operator SIM records of the SIM-change order (synchronous)
+     * @param imsiHistory      the IMSI history when {@code imsi-history} is in the SIM-change
+     *                         order (it runs last), else null
+     * @param imeiHistory      the IMEI history behind device change, or null (no evidence)
+     * @param deviceSource     evidenceSource label of a device-change answer
+     * @param forwardingSource evidenceSource label of a call-forwarding answer
+     * @param subscription     the subscription-history source
      */
-    public record Sources(String resolverSource, boolean monitoringViaS6a, boolean mapNeedsImsi,
-                          String mapSource, String s6aSource, SimChangeSource simChange) {
+    public record Sources(String resolverSource, boolean monitoringViaS6a, String mapSource, String s6aSource,
+                          SimChangeSource simChange, IdentityHistory imsiHistory, IdentityHistory imeiHistory,
+                          String deviceSource, String forwardingSource, SubscriptionSource subscription) {
+
+        /** Monitoring, UE ID and operator SIM records only: no history, no subscription source. */
+        public Sources(String resolverSource, boolean monitoringViaS6a, String mapSource, String s6aSource,
+                       SimChangeSource simChange) {
+            this(resolverSource, monitoringViaS6a, mapSource, s6aSource, simChange, null, null,
+                    IMEI_HISTORY, "MAP_ATSI", SubscriptionSource.NONE);
+        }
     }
+
+    /** evidenceSource of an answer from the IMSI history. */
+    public static final String IMSI_HISTORY = "IMSI_HISTORY";
+
+    /** evidenceSource of an answer from the IMEI history. */
+    public static final String IMEI_HISTORY = "IMEI_HISTORY";
 
     private final ExposureCoordinator coordinator;
     private final Sources sources;
@@ -159,7 +199,10 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
             outcome = switch (evt.operation()) {
                 case UE_ID -> ueId(evt, evt.request(UeIdReq.class));
                 case MONITORING -> monitoring(evt, evt.request(MonitoringEventSubscription.class));
-                case SIM_CHANGE -> simChange(evt.request(SimChangeReq.class));
+                case SIM_CHANGE -> simChange(evt, evt.request(SimChangeReq.class));
+                case DEVICE_CHANGE -> deviceChange(evt, evt.request(DeviceChangeReq.class));
+                case CALL_FORWARDING -> callForwarding(evt, evt.request(CallForwardingReq.class));
+                case SUBSCRIPTION -> subscription(evt.request(SubscriptionReq.class));
                 case REDEEM -> redeem(evt.context(), evt.request(OperatorTokenRedeemReq.class));
             };
         } catch (InterruptedException e) {
@@ -229,15 +272,10 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
             return ExposureOutcome.problem(ExposureCause.BUDGET_EXHAUSTED, "budget below one network stage");
         }
         String e164 = "+" + req.msisdn();
+        // The MAP verifier asks the own HLR with ATI by MSISDN (TS 29.002 clause 17.7.8
+        // SubscriberIdentity): no SendIMSI first, no IMSI needed.
         String imsi = null;
         boolean viaS6a = sources.monitoringViaS6a();
-        if (!viaS6a && sources.mapNeedsImsi()) {
-            ExposureOutcome<String> found = imsiOf(evt, e164, deadline);
-            if (!found.ok()) {
-                return ExposureOutcome.problem(found.problem());
-            }
-            imsi = found.value();
-        }
         long wait = Math.min(deadline - System.currentTimeMillis(),
                 (viaS6a ? SasTimeouts.DIAMETER_MS : SasTimeouts.MAP_MS) + RA_SLACK_MS);
         if (wait < MIN_NETWORK_MS) {
@@ -269,10 +307,19 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
         }
         String now = Instant.now().toString();
         if (ev.failed() && ev.failure() != FallbackReason.PURGED) {
-            return ev.failure() == FallbackReason.VERIFY_TIMEOUT
-                    ? ExposureOutcome.problem(ExposureCause.NETWORK_TIMEOUT, "verifier timed out")
-                    : ExposureOutcome.problem(ExposureCause.NETWORK_ERROR,
-                            "the core answered with an error, reject or abort");
+            if (ev.failure() == FallbackReason.VERIFY_TIMEOUT) {
+                return ExposureOutcome.problem(ExposureCause.NETWORK_TIMEOUT, "verifier timed out");
+            }
+            MapUserError refused = MapUserError.fromProtocol(ev.protocol()).orElse(null);
+            if (refused == MapUserError.UNKNOWN_SUBSCRIBER) {
+                return ExposureOutcome.problem(ExposureCause.SUBSCRIBER_NOT_FOUND,
+                        "the own HLR/HSS does not know the subscriber");
+            }
+            if (refused != null && refused.screening()) {
+                return ExposureOutcome.problem(ExposureCause.NETWORK_ERROR, SCREENED);
+            }
+            return ExposureOutcome.problem(ExposureCause.NETWORK_ERROR,
+                    "the core answered with an error, reject or abort");
         }
         boolean purged = ev.failed();
         List<MonitoringEventReport> reports = new ArrayList<>();
@@ -335,20 +382,208 @@ public final class SubscriberSbb implements Sbb, SleeEventHandler {
 
     // ---- SIM change ----------------------------------------------------------
 
-    private ExposureOutcome<SimChangeInfo> simChange(SimChangeReq req) {
+    /**
+     * The SIM-change source order: the operator SIM records first (synchronous, lab table
+     * today); then, when configured, {@code imsi-history} — a fresh SendIMSI whose answer the
+     * binding source has recorded in the IMSI history before this reads it.
+     */
+    private ExposureOutcome<SimChangeInfo> simChange(SubscriberQueryEvent evt, SimChangeReq req)
+            throws InterruptedException {
+        String e164 = "+" + req.msisdn();
         Optional<SimChange> found = sources.simChange() == null ? Optional.empty()
-                : sources.simChange().latest("+" + req.msisdn());
-        if (found.isEmpty()) {
-            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE,
-                    "no source could say when the SIM last changed");
+                : sources.simChange().latest(e164);
+        if (found.isPresent()) {
+            SimChange change = found.get();
+            String now = Instant.now().toString();
+            // Contract v1.1.0: a number no SIM was ever bound to is a 200 answer of its own
+            // (simAssociated: false, no date) — the source stated it; it is not NO_EVIDENCE.
+            return ExposureOutcome.ok(change.simBound()
+                    ? new SimChangeInfo(req.msisdn(), change.at().toString(), now, change.evidenceSource())
+                    : SimChangeInfo.noSim(req.msisdn(), now, change.evidenceSource()));
         }
-        SimChange change = found.get();
+        if (sources.imsiHistory() != null) {
+            return imsiHistory(evt, req, e164);
+        }
+        return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE,
+                "no source could say when the SIM last changed");
+    }
+
+    /**
+     * MAP SendIMSI to the own HLR (TS 29.002 clause 9.2.1), then the history: another IMSI
+     * seen before ⇒ {@code latestSimChange} = first sighting of the current one; only the
+     * current one ever seen ⇒ {@code monitoredSince}. Anything that is not a fresh network
+     * observation of this very IMSI is no evidence.
+     */
+    private ExposureOutcome<SimChangeInfo> imsiHistory(SubscriberQueryEvent evt, SimChangeReq req, String e164)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + evt.context().budgetMs();
+        if (evt.context().budgetMs() < MIN_NETWORK_MS) {
+            return ExposureOutcome.problem(ExposureCause.BUDGET_EXHAUSTED, "budget below one network stage");
+        }
+        RaCommandPort port = bindingRa;
+        if (port == null) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no SendIMSI source is wired");
+        }
+        Instant asked = Instant.ofEpochMilli(System.currentTimeMillis());
+        long wait = Math.min(deadline - System.currentTimeMillis(), SasTimeouts.MAP_MS + RA_SLACK_MS);
+        CompletableFuture<SubscriberBinding> reply = new CompletableFuture<>();
+        port.sendCommand(new LookupBindingCommand(evt.activityId(), null, e164, reply));
+        SubscriberBinding b;
+        try {
+            b = reply.get(wait, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            port.sendCommand(new AbortBindingCommand(evt.activityId(), "exposure:" + evt.activityId()));
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "SendIMSI did not answer");
+        } catch (ExecutionException e) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "SendIMSI failed");
+        }
+        if (b == null || !b.resolved() || b.imsi() == null) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the own HLR gave no IMSI for the number");
+        }
+        Optional<IdentityHistory.Summary> summary = read(sources.imsiHistory(), e164);
+        if (summary.isEmpty() || !summary.get().current().identity().equals(b.imsi())
+                || summary.get().current().lastSeen().isBefore(asked)) {
+            // e.g. a read-only export answered instead of the HLR: not a network observation.
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no fresh SendIMSI observation");
+        }
+        IdentityHistory.Summary h = summary.get();
         String now = Instant.now().toString();
-        // Contract v1.1.0: a number no SIM was ever bound to is a 200 answer of its own
-        // (simAssociated: false, no date) — the source stated it; it is not NO_EVIDENCE.
-        return ExposureOutcome.ok(change.simBound()
-                ? new SimChangeInfo(req.msisdn(), change.at().toString(), now, change.evidenceSource())
-                : SimChangeInfo.noSim(req.msisdn(), now, change.evidenceSource()));
+        String firstSeen = h.current().firstSeen().toString();
+        return ExposureOutcome.ok(h.changedBefore()
+                ? new SimChangeInfo(req.msisdn(), firstSeen, now, IMSI_HISTORY)
+                : SimChangeInfo.monitored(req.msisdn(), firstSeen, now, IMSI_HISTORY));
+    }
+
+    private static Optional<IdentityHistory.Summary> read(IdentityHistory history, String e164) {
+        try {
+            return history.summary(e164);
+        } catch (RuntimeException e) {
+            LOG.warn("[subscriber] identity history unreadable — no evidence: {}", e.toString());
+            return Optional.empty();
+        }
+    }
+
+    // ---- device change (ATI imei + IMEI history) ----------------------------------
+
+    private static final String SCREENED = "the own HLR refused the interrogation from this gsmSCF: the "
+            + "gsmSCF-Address must be on the HLR's allow-list (TS 29.002 clause 8.11.1.3)";
+
+    /**
+     * A fresh ATI asking for the IMEI; the backend has recorded its TAC+SNR in the IMEI
+     * history before this reads it. A software-version change keeps the same 14 digits and
+     * so the same episode (TS 29.272 clause 7.3.4). The IMEI is never part of the answer.
+     */
+    private ExposureOutcome<DeviceChangeInfo> deviceChange(SubscriberQueryEvent evt, DeviceChangeReq req)
+            throws InterruptedException {
+        IdentityHistory history = sources.imeiHistory();
+        if (history == null) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no device history is kept");
+        }
+        String e164 = "+" + req.msisdn();
+        Instant asked = Instant.ofEpochMilli(System.currentTimeMillis());
+        CompletableFuture<AtiResult> reply = new CompletableFuture<>();
+        ExposureOutcome<AtiResult> got = askMap(evt, new MapInterrogateCommand(evt.activityId(), e164, reply), reply);
+        if (!got.ok()) {
+            return ExposureOutcome.problem(got.problem());
+        }
+        AtiResult r = got.value();
+        if (!r.answered()) {
+            return mapFailure(r.outcome(), r.error());
+        }
+        if (!r.imeiReported()) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the own HLR answered without an IMEI");
+        }
+        Optional<IdentityHistory.Summary> summary = read(history, e164);
+        if (summary.isEmpty() || summary.get().current().lastSeen().isBefore(asked)) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the device history was not updated");
+        }
+        IdentityHistory.Summary h = summary.get();
+        String now = Instant.now().toString();
+        String firstSeen = h.current().firstSeen().toString();
+        return ExposureOutcome.ok(h.changedBefore()
+                ? DeviceChangeInfo.changed(req.msisdn(), firstSeen, now, sources.deviceSource())
+                : DeviceChangeInfo.monitored(req.msisdn(), firstSeen, now, sources.deviceSource()));
+    }
+
+    // ---- call forwarding (ATSI) -------------------------------------------------------
+
+    private ExposureOutcome<CallForwardingInfo> callForwarding(SubscriberQueryEvent evt, CallForwardingReq req)
+            throws InterruptedException {
+        String e164 = "+" + req.msisdn();
+        CompletableFuture<ForwardingResult> reply = new CompletableFuture<>();
+        ExposureOutcome<ForwardingResult> got = askMap(evt, new MapForwardingCommand(evt.activityId(), e164, reply),
+                reply);
+        if (!got.ok()) {
+            return ExposureOutcome.problem(got.problem());
+        }
+        ForwardingResult r = got.value();
+        if (r.outcome() != MapOutcome.ANSWERED) {
+            return mapFailure(r.outcome(), r.error());
+        }
+        List<CallForwarding> forwardings = new ArrayList<>();
+        for (Map.Entry<ForwardingType, Boolean> e : r.reported().entrySet()) {
+            forwardings.add(new CallForwarding(e.getKey().name(), e.getValue()));
+        }
+        if (forwardings.isEmpty()) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the own HLR reported no forwarding service");
+        }
+        return ExposureOutcome.ok(new CallForwardingInfo(req.msisdn(), forwardings, Instant.now().toString(),
+                sources.forwardingSource()));
+    }
+
+    /** One MAP verifier command within min(MAP budget, caller budget); timeout aborts the dialog. */
+    private <T> ExposureOutcome<T> askMap(SubscriberQueryEvent evt, com.microjainslee.api.OutboundCommand cmd,
+                                          CompletableFuture<T> reply) throws InterruptedException {
+        long wait = Math.min(evt.context().budgetMs(), SasTimeouts.MAP_MS + RA_SLACK_MS);
+        if (wait < MIN_NETWORK_MS) {
+            return ExposureOutcome.problem(ExposureCause.BUDGET_EXHAUSTED, "budget below one network stage");
+        }
+        RaCommandPort port = mapVerifierRa;
+        if (port == null) {
+            return ExposureOutcome.problem(ExposureCause.TRANSPORT_UNAVAILABLE, "no MAP verifier bound");
+        }
+        port.sendCommand(cmd);
+        try {
+            T value = reply.get(wait, TimeUnit.MILLISECONDS);
+            return value == null ? ExposureOutcome.problem(ExposureCause.NETWORK_ERROR, "MAP verifier failed")
+                    : ExposureOutcome.ok(value);
+        } catch (TimeoutException e) {
+            port.sendCommand(new AbortMapCommand(evt.activityId(), "dialog:" + evt.activityId()));
+            return ExposureOutcome.problem(ExposureCause.NETWORK_TIMEOUT, "the HLR did not answer; dialog aborted");
+        } catch (ExecutionException e) {
+            return ExposureOutcome.problem(ExposureCause.NETWORK_ERROR, "MAP verifier failed");
+        }
+    }
+
+    /**
+     * A non-answer of ATI/ATSI: the HLR not knowing the number is no evidence (404), its
+     * gsmSCF screening and every other error a network error, a timeout a network timeout.
+     */
+    private static <T> ExposureOutcome<T> mapFailure(MapOutcome outcome, MapUserError error) {
+        if (outcome == MapOutcome.TIMEOUT) {
+            return ExposureOutcome.problem(ExposureCause.NETWORK_TIMEOUT, "the HLR did not answer; dialog aborted");
+        }
+        if (outcome == MapOutcome.REFUSED && error == MapUserError.UNKNOWN_SUBSCRIBER) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "the own HLR does not know the number");
+        }
+        if (outcome == MapOutcome.REFUSED && error != null && error.screening()) {
+            return ExposureOutcome.problem(ExposureCause.NETWORK_ERROR, SCREENED);
+        }
+        return ExposureOutcome.problem(ExposureCause.NETWORK_ERROR, "the core answered with an error, reject or abort");
+    }
+
+    // ---- subscription history ----------------------------------------------------------
+
+    private ExposureOutcome<SubscriptionInfo> subscription(SubscriptionReq req) {
+        SubscriptionSource source = sources.subscription() == null ? SubscriptionSource.NONE : sources.subscription();
+        Optional<SubscriptionSource.Record> found = source.lookup("+" + req.msisdn());
+        if (found.isEmpty()) {
+            return ExposureOutcome.problem(ExposureCause.NO_EVIDENCE, "no subscription source holds the number");
+        }
+        SubscriptionSource.Record r = found.get();
+        return ExposureOutcome.ok(new SubscriptionInfo(req.msisdn(), r.subscriberSince().toString(),
+                r.numberAssignedSince().toString(), r.contractType(), r.evaluableFrom().toString(),
+                Instant.now().toString(), source.evidenceSource()));
     }
 
     // ---- operator token ------------------------------------------------------

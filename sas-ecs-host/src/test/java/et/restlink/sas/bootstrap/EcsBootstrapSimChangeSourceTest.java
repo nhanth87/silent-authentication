@@ -36,6 +36,16 @@ class EcsBootstrapSimChangeSourceTest {
     }
 
     @Test
+    void imsiHistoryLeavesTheLabRecordsFirstAndIsNotASynchronousSource() {
+        assertSame(LAB, EcsBootstrap.simChangeSource("lab,imsi-history", LAB, 0.5, 1, 30));
+        SubscriberSbb.SimChangeSource none = EcsBootstrap.simChangeSource("imsi-history", LAB, 0.5, 1, 30);
+        assertTrue(none != LAB, "without lab in the order the lab records are not read");
+        assertEquals(Optional.empty(), none.latest("+251911111111"));
+        assertTrue(EcsBootstrap.usesImsiHistory("lab,imsi-history"));
+        assertTrue(!EcsBootstrap.usesImsiHistory("lab"));
+    }
+
+    @Test
     void testRandomIsTheRandomSourceWithTheConfiguredAges() {
         SubscriberSbb.SimChangeSource old = EcsBootstrap.simChangeSource("test-random", LAB, 0.0, 2, 7);
         assertInstanceOf(RandomTestSimChangeSource.class, old);

@@ -93,6 +93,18 @@ public final class HlrSimulator
     private final int listenPort;
     private final int peerPort;
     private final SimState state;
+
+    /**
+     * The gsmSCF addresses (E.164 digits) whose ATI / ATSI this HLR answers (TS 29.002 clause
+     * 8.11.1.3). The lab default is the address the lab sas-ecs configures as its gsmSCF.
+     */
+    public static final String LAB_GSMSCF = "251911000099";
+    private volatile java.util.Set<String> allowedGsmScf = java.util.Set.of(LAB_GSMSCF);
+
+    /** Replaces the gsmSCF allow-list (digits only). */
+    public void setAllowedGsmScf(java.util.Set<String> digits) {
+        this.allowedGsmScf = java.util.Set.copyOf(digits);
+    }
     private final MessageLog log = new MessageLog();
     private final SecureRandom random = new SecureRandom();
 
@@ -224,42 +236,25 @@ public final class HlrSimulator
         return log;
     }
 
-    // ---- inbound PSI -------------------------------------------------------
+    // ---- inbound PSI — not an HLR operation -------------------------------
 
+    /**
+     * TS 29.002 clause 8.11.2.1: MAP-PROVIDE-SUBSCRIBER-INFO requests information from the
+     * VLR, SGSN or MME; the HLR sends it, it does not answer it. A conformant HLR leaves a PSI
+     * addressed to it unanswered, and so does this simulator, so a client that sends PSI to the
+     * HLR fails here as it would against the operator's HLR (it used to pass in the lab).
+     */
     @Override
     public void onProvideSubscriberInfoRequest(ProvideSubscriberInfoRequest req) {
         MAPDialogMobility dialog = req.getMAPDialog();
-        long invokeId = req.getInvokeId();
         try {
-            if (!state.attached()) {
-                // TS 29.002 PSI error list has no absentSubscriber; systemFailure maps cleanly.
-                MAPErrorMessage err = mapProvider.getMAPErrorMessageFactory()
-                        .createMAPErrorMessageSystemFailure(3, NetworkResource.hlr, null, null);
-                dialog.sendErrorComponent(invokeId, err);
-                // close(false) flushes the queued error component inside TC-END;
-                // release() would only expunge the dialog locally without sending.
-                dialog.close(false);
-                log.add(new MessageLog.Entry(Instant.now(), "IN", "provideSubscriberInfo",
-                        dialog.getLocalDialogId(), "ERROR systemFailure", "detached"));
-                return;
-            }
-            var pf = mapProvider.getMAPParameterFactory();
-            ISDNAddressString vlrNumber = pf.createISDNAddressString(
-                    AddressNature.international_number, NumberingPlan.ISDN, "251911000001");
-            CellGlobalIdOrServiceAreaIdOrLAI lai = pf.createCellGlobalIdOrServiceAreaIdOrLAI(
-                    pf.createLAIFixedLength(636, 1, 100));
-            LocationInformation loc = pf.createLocationInformation(1, null, vlrNumber, null,
-                    lai, null, null, null, null, false, false, null, null);
-            SubscriberState subState = pf.createSubscriberState(SubscriberStateChoice.assumedIdle, null);
-            SubscriberInfo info = pf.createSubscriberInfo(loc, subState, null,
-                    null, null, null, null, null, null, null, null, null, null, null, null, null, null);
-            dialog.addProvideSubscriberInfoResponse(invokeId, info, null);
-            dialog.close(false);
-            log.add(new MessageLog.Entry(Instant.now(), "OUT", "provideSubscriberInfo",
-                    dialog.getLocalDialogId(), "ReturnResultLast", "attached idle+LAI"));
-        } catch (MAPException e) {
-            LOG.warn("[hlr-sim] failed answering provideSubscriberInfo", e);
+            dialog.processInvokeWithoutAnswer(req.getInvokeId());
+        } catch (Exception e) {
+            LOG.debug("[hlr-sim] processInvokeWithoutAnswer failed: {}", e.toString());
         }
+        LOG.warn("[hlr-sim] PSI addressed to the HLR left unanswered (TS 29.002 clause 8.11.2.1: the VLR answers PSI)");
+        log.add(new MessageLog.Entry(Instant.now(), "IN", "provideSubscriberInfo",
+                dialog.getLocalDialogId(), "DROPPED", "PSI is answered by the VLR, not the HLR"));
     }
 
     // ---- inbound SAI -------------------------------------------------------
@@ -427,19 +422,130 @@ public final class HlrSimulator
         return out;
     }
 
-    // ---- inbound ATI — FS.11 Cat 1: logged, NEVER answered ------------------
+    // ---- inbound ATI — answered only for an allow-listed gsmSCF -------------
 
+    /**
+     * MAP-ANY-TIME-INTERROGATION (TS 29.002 clause 8.11.1): the gsmSCF asks the HLR for the
+     * subscriber state, the location and, with the v3 context, the IMEI. Clause 8.11.1.3: the
+     * HLR may screen on the gsmSCF-Address; this simulator answers only the addresses given
+     * with {@code --gsmscf-allow} and answers any other with the error ATI-NotAllowed (49).
+     * An operator-internal gsmSCF is the only caller; ATI from interconnect is FS.11 Category 1
+     * and is screened at the operator's border, not here.
+     */
     @Override
     public void onAnyTimeInterrogationRequest(AnyTimeInterrogationRequest req) {
         MAPDialogMobility dialog = req.getMAPDialog();
+        long invokeId = req.getInvokeId();
+        String gsmScf = req.getGsmSCFAddress() == null ? "" : req.getGsmSCFAddress().getAddress();
         try {
-            dialog.processInvokeWithoutAnswer(req.getInvokeId());
-        } catch (Exception e) {
-            LOG.debug("[hlr-sim] processInvokeWithoutAnswer failed: {}", e.toString());
+            if (!allowedGsmScf.contains(gsmScf)) {
+                dialog.sendErrorComponent(invokeId, mapProvider.getMAPErrorMessageFactory()
+                        .createMAPErrorMessageExtensionContainer(49L, null));    // ATI-NotAllowed
+                dialog.close(false);
+                log.add(new MessageLog.Entry(Instant.now(), "IN", "anyTimeInterrogation",
+                        dialog.getLocalDialogId(), "ERROR atiNotAllowed", "gsmSCF not allow-listed"));
+                return;
+            }
+            String msisdn = req.getSubscriberIdentity() != null && req.getSubscriberIdentity().getMSISDN() != null
+                    ? req.getSubscriberIdentity().getMSISDN().getAddress() : null;
+            SimState.Subscriber subscriber = msisdn == null ? null : state.byMsisdn(msisdn).orElse(null);
+            if (subscriber == null) {
+                dialog.sendErrorComponent(invokeId, mapProvider.getMAPErrorMessageFactory()
+                        .createMAPErrorMessageUnknownSubscriber(null, null));
+                dialog.close(false);
+                log.add(new MessageLog.Entry(Instant.now(), "IN", "anyTimeInterrogation",
+                        dialog.getLocalDialogId(), "ERROR unknownSubscriber", "no such number"));
+                return;
+            }
+            var asked = req.getRequestedInfo();
+            var pf = mapProvider.getMAPParameterFactory();
+            LocationInformation loc = null;
+            if (asked != null && asked.getLocationInformation() && subscriber.attached()) {
+                ISDNAddressString vlrNumber = pf.createISDNAddressString(
+                        AddressNature.international_number, NumberingPlan.ISDN, "251911000001");
+                CellGlobalIdOrServiceAreaIdOrLAI lai = pf.createCellGlobalIdOrServiceAreaIdOrLAI(
+                        pf.createLAIFixedLength(636, 1, 100));
+                loc = pf.createLocationInformation(1, null, vlrNumber, null,
+                        lai, null, null, null, null, false, false, null, null);
+            }
+            SubscriberState subState = asked != null && asked.getSubscriberState()
+                    // netDetNotReachable carries a NotReachableReason (TS 29.002 clause 17.7.1).
+                    ? (subscriber.attached()
+                            ? pf.createSubscriberState(SubscriberStateChoice.assumedIdle, null)
+                            : pf.createSubscriberState(SubscriberStateChoice.netDetNotReachable,
+                                    org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation
+                                            .NotReachableReason.imsiDetached))
+                    : null;
+            // IMEI (TS 29.002 Rel-5 CR 408): what the VLR holds for the handset.
+            var imei = asked != null && asked.getImei() && subscriber.attached()
+                    ? pf.createIMEI(state.imei(subscriber.msisdn())) : null;
+            SubscriberInfo info = pf.createSubscriberInfo(loc, subState, null, null, null, imei,
+                    null, null, null, null, null, null, null, null, null, null, null);
+            dialog.addAnyTimeInterrogationResponse(invokeId, info, null);
+            dialog.close(false);
+            log.add(new MessageLog.Entry(Instant.now(), "OUT", "anyTimeInterrogation",
+                    dialog.getLocalDialogId(), "ReturnResultLast",
+                    (subscriber.attached() ? "attached" : "detached") + (imei != null ? " +imei" : "")));
+        } catch (MAPException e) {
+            LOG.warn("[hlr-sim] failed answering anyTimeInterrogation", e);
         }
-        LOG.warn("[hlr-sim] inbound ATI dropped silently (FS.11 Cat 1)");
-        log.add(new MessageLog.Entry(Instant.now(), "IN", "anyTimeInterrogation",
-                dialog.getLocalDialogId(), "DROPPED", "FS.11 Cat 1 — no answer"));
+    }
+
+    // ---- inbound ATSI — forwarding services ----------------------------------
+
+    /**
+     * MAP-ANY-TIME-SUBSCRIPTION-INTERROGATION (TS 29.002 clause 8.11.3): the gsmSCF asks for one
+     * supplementary service (requestedSS-Info); the answer carries its Ext-ForwFeature with the
+     * Ext-SS-Status bits (clause 17.7.1): P (provisioned) always, R and A when it is active.
+     */
+    @Override
+    public void onAnyTimeSubscriptionInterrogationRequest(
+            org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation.AnyTimeSubscriptionInterrogationRequest req) {
+        MAPDialogMobility dialog = req.getMAPDialog();
+        long invokeId = req.getInvokeId();
+        String gsmScf = req.getGsmScfAddress() == null ? "" : req.getGsmScfAddress().getAddress();
+        try {
+            if (!allowedGsmScf.contains(gsmScf)) {
+                dialog.sendErrorComponent(invokeId, mapProvider.getMAPErrorMessageFactory()
+                        .createMAPErrorMessageExtensionContainer(60L, null));   // ATSI-NotAllowed (60)
+                dialog.close(false);
+                log.add(new MessageLog.Entry(Instant.now(), "IN", "anyTimeSubscriptionInterrogation",
+                        dialog.getLocalDialogId(), "ERROR atsiNotAllowed", "gsmSCF not allow-listed"));
+                return;
+            }
+            String msisdn = req.getSubscriberIdentity() != null && req.getSubscriberIdentity().getMSISDN() != null
+                    ? req.getSubscriberIdentity().getMSISDN().getAddress() : null;
+            SimState.Subscriber subscriber = msisdn == null ? null : state.byMsisdn(msisdn).orElse(null);
+            var asked = req.getRequestedSubscriptionInfo();
+            if (subscriber == null || asked == null || asked.getRequestedSSInfo() == null
+                    || asked.getRequestedSSInfo().getSsCode() == null) {
+                dialog.sendErrorComponent(invokeId, mapProvider.getMAPErrorMessageFactory()
+                        .createMAPErrorMessageUnknownSubscriber(null, null));
+                dialog.close(false);
+                log.add(new MessageLog.Entry(Instant.now(), "IN", "anyTimeSubscriptionInterrogation",
+                        dialog.getLocalDialogId(), "ERROR unknownSubscriber", "no such number or no SS asked"));
+                return;
+            }
+            int ssCode = asked.getRequestedSSInfo().getSsCode().getData();
+            boolean active = state.forwardingActive(subscriber.msisdn(), ssCode);
+            var pf = mapProvider.getMAPParameterFactory();
+            var status = pf.createExtSSStatus(false, true, active, active);   // Q, P, R, A
+            var to = active ? pf.createISDNAddressString(AddressNature.international_number,
+                    NumberingPlan.ISDN, "251900000000") : null;
+            var feature = pf.createExtForwFeature(null, status, to, null, null, null, null, null);
+            java.util.ArrayList<org.restcomm.protocols.ss7.map.api.service.mobility.subscriberManagement.ExtForwFeature>
+                    list = new java.util.ArrayList<>();
+            list.add(feature);
+            dialog.addAnyTimeSubscriptionInterrogationResponse(invokeId,
+                    pf.createCallForwardingData(list, false, null), null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null);
+            dialog.close(false);
+            log.add(new MessageLog.Entry(Instant.now(), "OUT", "anyTimeSubscriptionInterrogation",
+                    dialog.getLocalDialogId(), "ReturnResultLast",
+                    String.format("ss=0x%02X %s", ssCode, active ? "active" : "inactive")));
+        } catch (MAPException e) {
+            LOG.warn("[hlr-sim] failed answering anyTimeSubscriptionInterrogation", e);
+        }
     }
 
     // ---- MAPServiceListener component hooks ---------------------------------
@@ -556,8 +662,6 @@ public final class HlrSimulator
             org.restcomm.protocols.ss7.map.api.service.mobility.faultRecovery.RestoreDataResponse r) {}
     @Override public void onAnyTimeInterrogationResponse(
             org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation.AnyTimeInterrogationResponse r) {}
-    @Override public void onAnyTimeSubscriptionInterrogationRequest(
-            org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation.AnyTimeSubscriptionInterrogationRequest r) {}
     @Override public void onAnyTimeSubscriptionInterrogationResponse(
             org.restcomm.protocols.ss7.map.api.service.mobility.subscriberInformation.AnyTimeSubscriptionInterrogationResponse r) {}
     @Override public void onAnyTimeModificationRequest(

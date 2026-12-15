@@ -65,6 +65,7 @@ public final class ControlWebServer {
                 case "/health" -> health(exchange, method);
                 case "/messages" -> messages(exchange, method);
                 case "/subscribers" -> subscribers(exchange, method);
+                case "/subscriber" -> subscriber(exchange, method);
                 case "/expected-res" -> expectedRes(exchange, method);
                 default -> respond(exchange, 404, "application/json",
                         "{\"error\":\"not found: " + Json.escape(path) + "\"}");
@@ -106,6 +107,50 @@ public final class ControlWebServer {
             hlr.state().setVectors(number.intValue());
         }
         respond(exchange, 200, "application/json", stateJson());
+    }
+
+    /**
+     * Changes one subscriber, as the network would see it after a SIM swap, a device swap or a
+     * forwarding change: {@code POST /subscriber} with a flat JSON object {@code msisdn} and any of
+     * {@code imsi} (a new SIM), {@code imei} (a new handset, or only a new software version when
+     * the first 14 digits stay), {@code cfu}, {@code cfb}, {@code cfnry}, {@code cfnrc} (booleans:
+     * unconditional, busy, no reply, not reachable forwarding).
+     */
+    private void subscriber(HttpExchange exchange, String method) throws IOException {
+        requireMethod(method, "POST");
+        Map<String, Object> update = Json.parseFlatObject(
+                new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+        Object msisdn = update.get("msisdn");
+        if (!(msisdn instanceof String m) || m.isBlank()) {
+            throw new BadRequest("msisdn is required");
+        }
+        var state = hlr.state();
+        if (state.byMsisdn(m.replaceFirst("^\\+", "")).isEmpty()) {
+            throw new BadRequest("unknown msisdn");
+        }
+        try {
+            if (update.get("imsi") instanceof String imsi) {
+                state.swapSim(m, imsi);
+            }
+            if (update.get("imei") instanceof String imei) {
+                state.setImei(m, imei);
+            }
+        } catch (IllegalArgumentException e) {
+            throw new BadRequest(e.getMessage());
+        }
+        // TS 29.002 MAP-SS-Code: cfu 0x21, cfb 0x29, cfnry 0x2A, cfnrc 0x2B.
+        Map<String, Integer> codes = Map.of("cfu", 0x21, "cfb", 0x29, "cfnry", 0x2A, "cfnrc", 0x2B);
+        for (var e : codes.entrySet()) {
+            Object v = update.get(e.getKey());
+            if (v == null) {
+                continue;
+            }
+            if (!(v instanceof Boolean b)) {
+                throw new BadRequest(e.getKey() + " must be a boolean");
+            }
+            state.setForwarding(m, e.getValue(), b);
+        }
+        respond(exchange, 200, "application/json", "{\"ok\":true}");
     }
 
     /** The IMSI <-> MSISDN table, so a demo script can pick a subscriber. */

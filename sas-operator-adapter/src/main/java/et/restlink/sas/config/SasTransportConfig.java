@@ -153,13 +153,23 @@ public class SasTransportConfig {
             defaultValue = "restlink.et")
     String diameterDestinationRealm;
 
-    /** HLR/HSS Global Title for MAP PSI/SAI (used when map transport = jss7). */
+    /** Own HLR Global Title for MAP ATI/ATSI/SAI/SendIMSI (used when map transport = jss7). */
     @ConfigProperty(name = "sas.transport.jss7.hlr-gt", defaultValue = "251911000000")
     String jss7HlrGt;
 
     /** Local SAS Global Title (SCCP calling party) for MAP dialogs. */
     @ConfigProperty(name = "sas.transport.jss7.local-gt", defaultValue = "251911999999")
     String jss7LocalGt;
+
+    /**
+     * gsmSCF-Address (E.164) this node puts into MAP ANY-TIME-INTERROGATION and
+     * ANY-TIME-SUBSCRIPTION-INTERROGATION (3GPP TS 29.002 clause 17.7.1). The HLR may screen
+     * on it (clauses 8.11.1.3, 8.11.3.3): the operator allow-lists exactly this address.
+     * Required whenever {@code sas.transport.map=jss7}; without it no ATI is sent and the
+     * verifier fails closed (prod preflight PRO-43 refuses the deployment).
+     */
+    @ConfigProperty(name = "sas.transport.map.gsmscf-address")
+    java.util.Optional<String> mapGsmScfAddress;
 
     public boolean useJss7Map() {
         return "jss7".equalsIgnoreCase(mapTransport);
@@ -277,5 +287,10 @@ public class SasTransportConfig {
 
     public String jss7LocalGt() {
         return jss7LocalGt;
+    }
+
+    /** The configured gsmSCF-Address, or empty. */
+    public String mapGsmScfAddress() {
+        return mapGsmScfAddress == null ? "" : mapGsmScfAddress.orElse("").trim();
     }
 }

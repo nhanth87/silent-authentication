@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Silent Auth — layered E2E on the PACKAGED dists (layered ADR §8 M6, §9).
 #
-#   HLR simulator (sas-jss7-testapp)   SCTP :2906 ↔ sas-ecs :2907 (MAP: SAI, SendIMSI, PSI)
+#   HLR simulator (sas-jss7-testapp)   SCTP :2906 ↔ sas-ecs :2907 (MAP: SAI for TS.43 vectors,
+#                                      SendIMSI, ATI from the allow-listed gsmSCF; PSI is not an
+#                                      HLR operation, TS 29.002 clause 8.11.2.1)
 #   Diameter testapp (HSS)             SCTP :3868 ↔ sas-ecs (S6a peer, CER/CEA)
 #   sas-ecs   dist (:8095)             TS.43 + token redemption + subscriber exposure
 #   sas-camara dist (:8085)            CAMARA API gateway — HTTP to sas-ecs only
@@ -159,7 +161,7 @@ R=$(sim_swap "$AT")
 [[ "$R" == 404* ]] && ok "SIM Swap on live core: no SIM-change evidence → 404, never swapped:false" \
   || bad "SIM Swap live: $R"
 NV=$(nv_verify)
-expect_eq "NV on live core (PSI reachable, no SIM-change evidence → fail closed)" \
+expect_eq "NV on live core (ATI reachable, no SIM-change evidence → fail closed)" \
   "$(jq -r .devicePhoneNumberVerified <<<"$NV")" false
 grep -q 'SIM_SWAP_SUSPECT' "$OUT/logs-camara"/*.log "$OUT/camara.log" 2>/dev/null \
   && ok "gateway recorded SIM_SWAP_SUSPECT (no SIM-change source on live transports)" \
@@ -196,8 +198,11 @@ if command -v tshark >/dev/null 2>&1; then
   map_ops=$(tshark -r "$OUT/layered-e2e.pcap" -Y gsm_map -T fields -e _ws.col.Info 2>/dev/null \
     | { grep -oE 'invoke [A-Za-z]+' || true; } | sort | uniq -c | tr -s ' ')
   echo "$map_ops" | sed 's/^/     /'
-  for op in sendAuthenticationInfo sendIMSI provideSubscriberInfo; do
+  for op in sendAuthenticationInfo sendIMSI anyTimeInterrogation; do
     [[ "$map_ops" == *"$op"* ]] && ok "MAP $op on the wire" || bad "MAP $op missing from the pcap"
+  done
+  for op in provideSubscriberInfo; do
+    [[ "$map_ops" != *"$op"* ]] && ok "no MAP $op to the HLR (the VLR answers PSI)" || bad "MAP $op sent to the HLR"
   done
   dia=$( (tshark -r "$OUT/layered-e2e.pcap" -Y 'diameter.cmd.code == 257' 2>/dev/null || true) | wc -l)
   [[ "$dia" -gt 0 ]] && ok "Diameter CER/CEA on the wire ($dia frames)" || bad "no Diameter capabilities exchange"

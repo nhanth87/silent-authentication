@@ -13,6 +13,8 @@ import com.microjainslee.api.RaCommandPort;
 import com.microjainslee.api.RaEndpointPort;
 
 import et.restlink.sas.ras.mapverifier.command.AbortMapCommand;
+import et.restlink.sas.ras.mapverifier.command.MapForwardingCommand;
+import et.restlink.sas.ras.mapverifier.command.MapInterrogateCommand;
 import et.restlink.sas.ras.mapverifier.command.MapVerifyCommand;
 
 import org.apache.logging.log4j.LogManager;
@@ -74,6 +76,10 @@ public final class MapVerifierRaEndpoint implements RaEndpointPort, RaCommandPor
     public void sendCommand(OutboundCommand command) {
         if (command instanceof MapVerifyCommand mc) {
             delegate.verify(mc);
+        } else if (command instanceof MapInterrogateCommand ic) {
+            delegate.interrogate(ic);
+        } else if (command instanceof MapForwardingCommand fc) {
+            delegate.forwarding(fc);
         } else if (command instanceof AbortMapCommand ac) {
             delegate.abort(ac.reqId(), ac.dialogId());
         } else {

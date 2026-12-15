@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.net.ServerSocket;
 import java.nio.file.Files;
@@ -101,19 +102,16 @@ class LiveLoopTest {
 
     @Test
     @Order(1)
-    void psiAnswersSubscriberStateAndLocationWithinBudget() throws Exception {
+    void psiToTheHlrIsLeftUnansweredAsTheStandardSays() throws Exception {
+        // TS 29.002 clause 8.11.2.1: PSI requests information from the VLR/SGSN/MME; the HLR
+        // sends it and does not answer it. A verifier that sent PSI to the HLR passed here before.
         sim.state().setAttached(true);
-
-        long start = System.currentTimeMillis();
-        var future = client.runPsi(IMSI);
-        LiveMapClient.PsiResult result = future.get(2_000, TimeUnit.MILLISECONDS);
-        long elapsed = System.currentTimeMillis() - start;
-
-        assertTrue(result.ok(), () -> "PSI failed: " + result.errorText());
-        assertTrue(result.reachable(), "subscriberState should be assumedIdle");
-        assertTrue(result.locationPlausible(), "locationInformation should be present");
-        assertTrue(elapsed <= 2_000, "PSI took " + elapsed + " ms (budget 2000 ms)");
-        assertTrue(elapsed <= 2_000 && elapsed > 0, "sanity: measured round trip");
+        var future = client.runPsi(SimState.DEFAULT_IMSI);
+        assertThrows(TimeoutException.class, () -> future.get(1_500, TimeUnit.MILLISECONDS),
+                "the HLR must not answer PSI");
+        boolean dropped = sim.log().snapshot().stream()
+                .anyMatch(e -> "provideSubscriberInfo".equals(e.operation()) && "DROPPED".equals(e.result()));
+        assertTrue(dropped, "the sim logs the PSI it left unanswered");
     }
 
     @Test
@@ -198,41 +196,45 @@ class LiveLoopTest {
 
     @Test
     @Order(3)
-    void atiIsNeverAnsweredAndDialogAbortsCleanly() throws Exception {
+    void atiFromTheAllowListedGsmScfIsAnsweredWithStateAndImei() throws Exception {
+        // TS 29.002 clause 8.11.1: the gsmSCF asks the HLR; clause 8.11.1.3: the HLR screens
+        // the gsmSCF-Address. The lab allow-list holds HlrSimulator.LAB_GSMSCF.
         sim.state().setAttached(true);
+        var answer = client.runAti(SimState.DEFAULT_MSISDN, HlrSimulator.LAB_GSMSCF)
+                .answered().get(2_000, TimeUnit.MILLISECONDS);
+        assertTrue(answer.answered(), () -> "ATI failed: " + answer.errorText());
+        assertTrue(answer.reachable(), "assumedIdle while attached");
+        assertEquals(SimState.DEFAULT_IMEI, answer.imei(), "the IMEI the VLR holds");
 
-        var handle = client.runAti(IMSI);
-        assertThrows(TimeoutException.class,
-                () -> handle.answered().get(1_500, TimeUnit.MILLISECONDS),
-                "ATI must NOT be answered within 1500 ms (FS.11 Cat 1)");
+        sim.state().setImei(SimState.DEFAULT_MSISDN, "354000000000017");
+        var swapped = client.runAti(SimState.DEFAULT_MSISDN, HlrSimulator.LAB_GSMSCF)
+                .answered().get(2_000, TimeUnit.MILLISECONDS);
+        assertEquals("354000000000017", swapped.imei(), "a device swap shows as a new IMEI");
+    }
 
-        // No answer arrived; abort the dialog like the fail-closed verifier does.
-        client.abortDialog(handle.dialog());
-
-        // Give any stray answer a grace period — it must stay silent.
-        assertThrows(TimeoutException.class,
-                () -> handle.answered().get(500, TimeUnit.MILLISECONDS),
-                "ATI answered late — FS.11 regression");
-
-        boolean droppedLogged = sim.log().snapshot().stream()
-                .anyMatch(e -> "anyTimeInterrogation".equals(e.operation())
-                        && "DROPPED".equals(e.result()));
-        assertTrue(droppedLogged, "sim must log the dropped ATI");
+    @Test
+    @Order(3)
+    void atiFromAnUnlistedGsmScfGetsAtiNotAllowed() throws Exception {
+        var answer = client.runAti(SimState.DEFAULT_MSISDN, LiveMapClient.DEFAULT_LOCAL_GT)
+                .answered().get(2_000, TimeUnit.MILLISECONDS);
+        assertFalse(answer.answered(), "an unlisted gsmSCF is refused");
+        assertTrue(answer.errorText() != null && answer.errorText().startsWith("error:"),
+                () -> "expected the ATI-NotAllowed error component, got " + answer.errorText());
+        boolean refused = sim.log().snapshot().stream()
+                .anyMatch(e -> "anyTimeInterrogation".equals(e.operation()) && "ERROR atiNotAllowed".equals(e.result()));
+        assertTrue(refused, "the sim logs the refusal");
     }
 
     @Test
     @Order(4)
-    void detachedPsiReturnsErrorAndClientFailsClosed() throws Exception {
+    void detachedAtiAnswersNotReachableAndNoImei() throws Exception {
         sim.state().setAttached(false);
         try {
-            var future = client.runPsi(IMSI);
-            LiveMapClient.PsiResult result = future.get(2_000, TimeUnit.MILLISECONDS);
-
-            assertFalse(result.ok(), "detached PSI must map to failure");
-            assertFalse(result.reachable(), "no reachable evidence on error path");
-            assertFalse(result.locationPlausible(), "no location evidence on error path");
-            assertTrue(result.errorText() != null && result.errorText().startsWith("error:"),
-                    () -> "expected MAP error component, got: " + result.errorText());
+            var answer = client.runAti(SimState.DEFAULT_MSISDN, HlrSimulator.LAB_GSMSCF)
+                    .answered().get(2_000, TimeUnit.MILLISECONDS);
+            assertTrue(answer.answered(), "the HLR answers ATI for a detached subscriber");
+            assertFalse(answer.reachable(), "netDetNotReachable is not reachable");
+            assertNull(answer.imei(), "no IMEI without a serving VLR");
         } finally {
             sim.state().setAttached(true);
         }

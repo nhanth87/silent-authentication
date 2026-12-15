@@ -17,12 +17,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Pilot MAP verifier: a seeded subscriber table simulating PSI (reachable +
- * location) and SAI (SIM-swap freshness). Never uses ATI (intra-net HLR only).
+ * Pilot MAP verifier: a seeded subscriber table standing in for one any-time
+ * interrogation of the own HLR (reachable + location, and an IMEI when one is seeded)
+ * plus a lab SIM-change age. Nothing here is signalled; no interconnect is ever asked.
  *
  * <p>Access-tech dispatch (fail-closed):</p>
  * <ul>
- *   <li>GS_2G3G → MAP PSI + SAI (this backend).</li>
+ *   <li>GS_2G3G → MAP ATI to the own HLR (this backend, lab stand-in).</li>
  *   <li>LTE / NR → Diameter S6a verifier RA (not this backend).</li>
  *   <li>WIFI   → SWx/EAP-AKA TS.43 (P1 — returns {@link FallbackReason#WIFI_NOT_READY}).</li>
  * </ul>
@@ -37,6 +38,9 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
     }
 
     private final Map<String, Subscriber> subscribers = new ConcurrentHashMap<>();
+    private final Map<String, String> imeis = new ConcurrentHashMap<>();
+    private final Map<String, Map<ForwardingType, Boolean>> forwardings = new ConcurrentHashMap<>();
+    private volatile IdentityObserver imeiObserver;
     private final long simulatedLatencyMs;
     private final String expectedRegion;
 
@@ -52,6 +56,51 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
     public void seed(String msisdn, String imsi, boolean attached,
                      long lastImsiChangeEpochMs, String vlrRegion) {
         subscribers.put(msisdn, new Subscriber(imsi, attached, lastImsiChangeEpochMs, vlrRegion));
+    }
+
+    /** Lab IMEI of a seeded subscriber (14-16 digits), reported by {@link #interrogate}. */
+    public void seedImei(String msisdn, String imei) {
+        imeis.put(msisdn, imei);
+    }
+
+    /** Lab forwarding state of a seeded subscriber: the services the "HLR" reports. */
+    public void seedForwarding(String msisdn, Map<ForwardingType, Boolean> reported) {
+        forwardings.put(msisdn, Map.copyOf(reported));
+    }
+
+    /** Same contract as the live backend: the TAC+SNR of every IMEI an answer carries. */
+    public void setImeiObserver(IdentityObserver observer) {
+        this.imeiObserver = observer;
+    }
+
+    /**
+     * Lab stand-in for one ATI: an unknown number is the HLR's unknownSubscriber; a seeded
+     * IMEI is handed to the observer exactly as the live backend does.
+     */
+    @Override
+    public CompletableFuture<AtiResult> interrogate(String msisdn) {
+        Subscriber s = subscribers.get(msisdn);
+        if (s == null) {
+            return CompletableFuture.completedFuture(AtiResult.refused(MapUserError.UNKNOWN_SUBSCRIBER));
+        }
+        String tacSnr = ImeiDigits.tacSnr(imeis.get(msisdn)).orElse(null);
+        IdentityObserver observer = imeiObserver;
+        if (tacSnr != null && observer != null) {
+            observer.observed(msisdn, tacSnr);
+        }
+        boolean located = expectedRegion.equalsIgnoreCase(s.vlrRegion());
+        return CompletableFuture.completedFuture(AtiResult.answered(s.attached(), true,
+                LabLocation.of(located), tacSnr != null));
+    }
+
+    /** Lab stand-in for the ATSI questions: the seeded services, or none reported. */
+    @Override
+    public CompletableFuture<ForwardingResult> forwarding(String msisdn) {
+        if (!subscribers.containsKey(msisdn)) {
+            return CompletableFuture.completedFuture(ForwardingResult.refused(MapUserError.UNKNOWN_SUBSCRIBER));
+        }
+        return CompletableFuture.completedFuture(
+                ForwardingResult.answered(forwardings.getOrDefault(msisdn, Map.of())));
     }
 
     /**
@@ -92,21 +141,22 @@ public final class InMemoryMapVerifierBackend implements MapVerifierBackend {
 
             Subscriber s = subscribers.get(msisdn);
             if (s == null) {
-                // PSI on an unknown subscriber returns an error component (fail closed).
-                return VerificationEvidence.fail(FallbackReason.VERIFY_ERROR, "MAP-PSI");
+                // ATI on an unknown subscriber returns an error component (fail closed).
+                return VerificationEvidence.fail(FallbackReason.VERIFY_ERROR, "MAP-ATI");
             }
             if (imsi != null && !imsi.equals(s.imsi())) {
-                // Resolved IMSI ≠ HLR IMSI ⇒ SIM-swap suspect (SAI, FS.11 Cat 3.2).
-                return VerificationEvidence.fail(FallbackReason.SIM_SWAP_SUSPECT, "MAP-SAI");
+                // Resolved IMSI ≠ the lab HLR's IMSI ⇒ SIM-swap suspect (lab SIM records).
+                return VerificationEvidence.fail(FallbackReason.SIM_SWAP_SUSPECT, "MAP-LAB-SIM");
             }
 
             boolean reachable = s.attached();
             boolean notSimSwapped = (nowMs - s.lastImsiChangeEpochMs()) >= SWAP_COOLDOWN_MS;
             boolean locationPlausible = expectedRegion.equalsIgnoreCase(s.vlrRegion());
 
-            // PSI (70) + SAI (56) — never ATI (71).
+            // Stands in for ATI (71) to the own HLR plus the lab SIM records — never PSI (70)
+            // to the HLR, never SAI (56) on the verify path.
             return VerificationEvidence.ok(reachable, notSimSwapped, locationPlausible,
-                    "MAP-PSI+SAI").withLocation(LabLocation.of(locationPlausible));
+                    "MAP-ATI").withLocation(LabLocation.of(locationPlausible));
         });
     }
 }

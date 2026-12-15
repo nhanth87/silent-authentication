@@ -10,7 +10,13 @@ package et.restlink.sas.subscriber;
 import et.restlink.sas.subscriber.dto.MonitoringEventReports;
 import et.restlink.sas.subscriber.dto.MonitoringEventSubscription;
 import et.restlink.sas.subscriber.dto.OperatorTokenRedeemReq;
+import et.restlink.sas.subscriber.dto.CallForwardingInfo;
+import et.restlink.sas.subscriber.dto.CallForwardingReq;
+import et.restlink.sas.subscriber.dto.DeviceChangeInfo;
+import et.restlink.sas.subscriber.dto.DeviceChangeReq;
 import et.restlink.sas.subscriber.dto.SimChangeInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionInfo;
+import et.restlink.sas.subscriber.dto.SubscriptionReq;
 import et.restlink.sas.subscriber.dto.SimChangeReq;
 import et.restlink.sas.subscriber.dto.SubscriberVerificationResult;
 import et.restlink.sas.subscriber.dto.UeIdInfo;
@@ -41,7 +47,42 @@ public interface SubscriberService {
     CompletableFuture<ExposureOutcome<SimChangeInfo>> retrieveSimChange(
             ExposureContext ctx, SimChangeReq req);
 
+    /**
+     * {@code POST /device-change/retrieve}: the latest device (IMEI) change, or since when no
+     * change was observed, or {@code NO_EVIDENCE}. An implementation that does not offer it
+     * answers {@code TRANSPORT_UNAVAILABLE} (fail closed).
+     */
+    default CompletableFuture<ExposureOutcome<DeviceChangeInfo>> retrieveDeviceChange(
+            ExposureContext ctx, DeviceChangeReq req) {
+        return notOffered();
+    }
+
+    /**
+     * {@code POST /call-forwarding/retrieve}: the forwarding services the operator reported,
+     * or {@code NO_EVIDENCE}. Not offered ⇒ {@code TRANSPORT_UNAVAILABLE}.
+     */
+    default CompletableFuture<ExposureOutcome<CallForwardingInfo>> retrieveCallForwarding(
+            ExposureContext ctx, CallForwardingReq req) {
+        return notOffered();
+    }
+
+    /**
+     * {@code POST /subscription/retrieve}: tenure, number assignment and contract type from
+     * the subscription-history source, or {@code NO_EVIDENCE}. Not offered ⇒
+     * {@code TRANSPORT_UNAVAILABLE}.
+     */
+    default CompletableFuture<ExposureOutcome<SubscriptionInfo>> retrieveSubscription(
+            ExposureContext ctx, SubscriptionReq req) {
+        return notOffered();
+    }
+
     /** {@code POST /operator-token/redeem}: single use, keyed on (token jti, request id). */
     CompletableFuture<ExposureOutcome<SubscriberVerificationResult>> redeemOperatorToken(
             ExposureContext ctx, OperatorTokenRedeemReq req);
+
+    /** The answer of an operation this implementation does not offer: fail closed. */
+    private static <T> CompletableFuture<ExposureOutcome<T>> notOffered() {
+        return CompletableFuture.completedFuture(ExposureOutcome.problem(
+                ExposureCause.TRANSPORT_UNAVAILABLE, "operation not offered by this subscriber service"));
+    }
 }

@@ -25,9 +25,9 @@ import java.util.Objects;
 @EventType(name = "SubscriberQuery", vendor = "et.restlink.sas", version = "1.0")
 public final class SubscriberQueryEvent implements SleeEvent {
 
-    /** The four operations of the exposure contract. */
+    /** The operations of the exposure contract (1.2.0). */
     public enum Operation {
-        UE_ID, MONITORING, SIM_CHANGE, REDEEM
+        UE_ID, MONITORING, SIM_CHANGE, DEVICE_CHANGE, CALL_FORWARDING, SUBSCRIPTION, REDEEM
     }
 
     private final String activityId;

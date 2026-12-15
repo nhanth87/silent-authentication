@@ -18,10 +18,11 @@ budgets:
 # Each gate maps to a checker in run_hardness.py (check: key).
 gates:
   - id: H1
-    title: Resolver→Verifier hand-off, one PSI probe
+    title: Resolver→Verifier hand-off, one ATI probe to the own HLR
     spec: ["TS 29.002"]
-    clause: provideSubscriberInfo (op 70)
-    rule: IP:port:ts → MSISDN/IMSI, then exactly one PSI probe
+    clause: anyTimeInterrogation (op 71) from an allow-listed gsmSCF, clause 8.11.1 / 8.11.1.3
+    rule: IP:port:ts → MSISDN, then exactly one ATI probe to the own HLR (PSI is answered by the
+      VLR, clause 8.11.2.1, and is never sent to the HLR)
     check: mapping_present
     expect: { key: "reachable_2g3g" }
 
@@ -29,15 +30,16 @@ gates:
     title: No interconnect ATI
     spec: ["TS 29.002", "FS.11"]
     clause: anyTimeInterrogation (op 71) — Category 1
-    rule: ATI targets own HLR only, never interconnect
+    rule: ATI targets own HLR only (operator-internal gsmSCF), never interconnect
     check: flag
     expect: { key: "no_interconnect_ati", value: true }
 
   - id: H3
     title: SIM-swap freshness — 2G/3G
     spec: ["TS 29.002"]
-    clause: sendAuthenticationInfo (op 56)
-    rule: last-seen auth-vector set vs new set ⇒ swap flag
+    clause: sendIMSI (op 58), clause 9.2.1
+    rule: network-observed MSISDN→IMSI history ⇒ a new IMSI is a SIM swap; before the first
+      observation "no change observed since", never "not swapped"; no SAI (it consumes vectors)
     check: mapping_present
     expect: { key: "fresh_2g3g" }
 
@@ -422,7 +424,7 @@ gates:
   - id: H18
     title: no fake signalling path in production
     spec: ["TS 29.002", "TS 29.272", "TS 29.273", "TS 29.338"]
-    clause: PSI/ATI/SAI + Sh UDR (read-only) + S6b-RADIUS provisioning + SGd fallback SMS
+    clause: ATI/ATSI/SendIMSI + SAI (TS.43 only) + Sh UDR (read-only) + S6b-RADIUS provisioning + SGd fallback SMS
     rule: the CAMARA gateway configures no signalling transport (layered ADR §2 — MAP,
       Diameter and the resolver feed live in sas-ecs), reaches the entitlement server over
       HTTPS (not plain HTTP, not loopback) with a real home PLMN, and never switches the OTP

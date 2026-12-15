@@ -77,6 +77,7 @@ public final class MapSendImsiBinding
 
     private volatile MAPProvider mapProvider;
     private volatile boolean started;
+    private volatile et.restlink.sas.ras.mapverifier.IdentityObserver imsiObserver;
 
     /**
      * @param provider the MAP provider of the stack this process already runs. It is
@@ -144,6 +145,16 @@ public final class MapSendImsiBinding
     @Override
     public String name() {
         return "map-smi";
+    }
+
+    /**
+     * Receives every (number, IMSI) pair a SendIMSI answer carries (TS 29.002 clause
+     * 9.2.1: the HLR returns the IMSI of the MSISDN it was asked about), whatever the
+     * caller then decides — the entitlement server keeps it as SIM-change history. Called
+     * before the caller is completed.
+     */
+    public void setImsiObserver(et.restlink.sas.ras.mapverifier.IdentityObserver observer) {
+        this.imsiObserver = observer;
     }
 
     public boolean isStarted() {
@@ -223,7 +234,7 @@ public final class MapSendImsiBinding
                             NumberingPlan.ISDN, digits);
             dialog.addSendImsiRequest(number);
             dialog.send();
-            LOG.info("[binding] SendIMSI sent msisdn={}", msisdn);
+            LOG.info("[binding] SendIMSI sent msisdn={}", maskNumber(digits));
         } catch (MAPException e) {
             LOG.warn("[binding] SendIMSI send failed", e);
             if (dialog != null) {
@@ -270,6 +281,16 @@ public final class MapSendImsiBinding
             future.complete(SubscriberBinding.unresolved(claim.provedImsi(), name() + "-empty"));
             return;
         }
+        // The HLR's answer is the SIM bound to the number now, whatever the claim: it is
+        // recorded first, so a reader of the history sees it once the caller is completed.
+        et.restlink.sas.ras.mapverifier.IdentityObserver observer = imsiObserver;
+        if (observer != null) {
+            try {
+                observer.observed(claim.claimedMsisdn(), imsi);
+            } catch (RuntimeException e) {
+                LOG.warn("[binding] SIM-change history not updated: {}", e.toString());
+            }
+        }
         // The number is resolved only because the HLR confirmed it belongs to the IMSI
         // the EAP exchange proved. A disagreement is unresolved, not a near-miss.
         if (claim.provedImsi() != null && !claim.provedImsi().equals(imsi)) {
@@ -281,7 +302,7 @@ public final class MapSendImsiBinding
         future.complete(SubscriberBinding.resolved(claim.provedImsi() == null ? imsi : claim.provedImsi(),
                 claim.claimedMsisdn(), name()));
         LOG.info("[binding] SendIMSI confirmed msisdn={} imsi={}",
-                claim.claimedMsisdn(), mask(imsi));
+                maskNumber(claim.claimedMsisdn()), mask(imsi));
     }
 
     private record Claim(String provedImsi, String claimedMsisdn) {}
@@ -436,6 +457,12 @@ public final class MapSendImsiBinding
      */
     private org.restcomm.protocols.ss7.sccp.parameter.SccpAddress gtAddress(String digits) {
         return et.restlink.sas.ras.mapverifier.Jss7MapVerifierBackend.gtAddress(digits, OAM_SSN);
+    }
+
+    /** A number for a log line: the first three and the last two digits only. */
+    private static String maskNumber(String number) {
+        String d = number == null ? "" : number.replace("+", "");
+        return d.length() < 6 ? "***" : d.substring(0, 3) + "****" + d.substring(d.length() - 2);
     }
 
     private static String mask(String imsi) {
