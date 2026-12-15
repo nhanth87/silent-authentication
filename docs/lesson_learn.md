@@ -387,3 +387,20 @@ GetPhoneNumber for the server). Details: `docs/design/ts43-conformance-matrix.md
   emulator run a Gx/Sd lookup answered after 257 ms but the 300 ms resolver budget was gone
   at 316 ms (the ECS spent 130 ms before sending the CCR while the host was loaded): the login
   failed closed, as designed. Do not widen the budget to make a loaded lab green; rerun.
+
+## 2026-12-16 — Location and KYC age: the cell stays inside, a missing source is never an area
+
+- **What happened.** CAMARA Device Location needs a circle; the HLR gives a cell. ADR R8 kept
+  every coordinate off the exposure hop.
+- **Fix.** sas-ecs maps the ATI CGI to a circle through the operator's cell-site table and only
+  the circle crosses (exposure 1.3.0). With no table (`sas.ecs.location.source=none`, the
+  production default) or an unknown cell the answer is no evidence, and the gateway says
+  `422 …UNABLE_TO_LOCATE`, never a default area. KYC age follows the same rule: no birthdate is
+  `not_available`, which is neither "of age" nor "under age"; the SDK's `AgeCheck.ofAge()` is
+  true only for an explicit `"true"`.
+- **Also.** A `mvn install` repackages the Quarkus apps without the lab profile (the H2 driver
+  is a build-time choice): a smoke script that runs `target/quarkus-app` needs the dist build
+  flags (`-Dquarkus.profile=lab`), as `package-dist.sh` uses. New OAuth scopes must also be
+  added to `OAuthScopePolicy`, or the token endpoint refuses them with no hint in the API.
+- **Not done.** Geofencing Subscriptions: it needs a background evaluator and callback delivery
+  to a consumer URL (SSRF rules), which belong in an RA, not a half-working resource.
