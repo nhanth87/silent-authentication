@@ -252,9 +252,22 @@ public class SimSwapResource {
                     "no SIM-change evidence for the requested identifier", correlator);
         }
 
+        if (simChange.state() == SimChangeEvidence.State.MONITORED
+                && simChange.at().isAfter(Instant.now().minus(Duration.ofHours(maxAgeHours)))) {
+            // The network has watched this number for less than maxAge: "not swapped" would
+            // cover hours nobody observed. Fail closed, as for no evidence.
+            audit.detail("evidence", "MONITORED_TOO_SHORT");
+            LOG.info("[SAS] /sim-swap/v2/check msisdn={} history shorter than {}h (fail-closed 404)",
+                    mask(identity.msisdn()), maxAgeHours);
+            return error(404, CODE_IDENTIFIER_NOT_FOUND,
+                    "the SIM-change history of this number does not yet cover " + maxAgeHours + " hours",
+                    correlator);
+        }
+
         // NO_SIM is the evidence source saying that no SIM was ever bound to the number: no
         // SIM change can have happened in any window. A bound SIM counts from the instant it
         // was bound — the last swap, or the activation of a SIM that was never swapped.
+        // MONITORED that reaches here covers the whole window without a change.
         boolean swapped = simChange.state() == SimChangeEvidence.State.SIM_BOUND
                 && Duration.between(simChange.at(), Instant.now())
                         .compareTo(Duration.ofHours(maxAgeHours)) <= 0;
@@ -327,6 +340,19 @@ public class SimSwapResource {
         if (simChange.state() == SimChangeEvidence.State.NO_SIM) {
             answer = SimSwapInfo.withheld(null);
             result = "NO_SIM";
+        } else if (simChange.state() == SimChangeEvidence.State.MONITORED) {
+            // No change seen since the history began: latestSimChange null + monitoredPeriod N
+            // reads "no SIM change in the last N days" (sim-swap.yaml SimSwapInfo). Under one
+            // whole day there is no valid monitoredPeriod (minimum 1): fail closed.
+            long days = Duration.between(simChange.at(), Instant.now()).toDays();
+            if (days < MONITORED_PERIOD_MIN_DAYS) {
+                audit.detail("result", "MONITORED_TOO_SHORT");
+                return error(404, CODE_IDENTIFIER_NOT_FOUND,
+                        "the SIM-change history of this number is shorter than one day", correlator);
+            }
+            int cap = monitoredDays == null ? MONITORED_PERIOD_MAX_DAYS : monitoredDays;
+            answer = SimSwapInfo.withheld((int) Math.min(days, cap));
+            result = "NO_CHANGE_OBSERVED";
         } else if (monitoredDays != null
                 && simChange.at().isBefore(Instant.now().minus(Duration.ofDays(monitoredDays)))) {
             answer = SimSwapInfo.withheld(monitoredDays);

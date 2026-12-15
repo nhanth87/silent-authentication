@@ -657,6 +657,45 @@ class SimSwapResourceTest {
                 mapper.writeValueAsString(SimSwapInfo.of(Instant.parse("2026-08-01T06:07:08Z"))));
     }
 
+    // ---- no change observed since (the entitlement server's IMSI history) ----
+
+    @Test
+    void check_historyCoveringTheWindowWithoutAChange_swappedFalse() throws Exception {
+        resource.simSwapEvidence = answering(SimChangeEvidence.noChangeSince(hoursAgo(300)));
+        assertFalse(checkJson(new SimSwapCheckRequest(MSISDN_A, null), "m-1").get("swapped").asBoolean());
+    }
+
+    @Test
+    void check_historyShorterThanTheWindow_404NeverSwappedFalse() throws Exception {
+        resource.simSwapEvidence = answering(SimChangeEvidence.noChangeSince(hoursAgo(10)));
+        assertCamaraError(404, "IDENTIFIER_NOT_FOUND",
+                resource.check(new SimSwapCheckRequest(MSISDN_A, 240), "m-2", "Bearer lab"));
+        assertFalse(checkJson(new SimSwapCheckRequest(MSISDN_A, 6), "m-3").get("swapped").asBoolean());
+    }
+
+    @Test
+    void retrieveDate_noChangeObserved_nullWithTheQuietDays() throws Exception {
+        resource.simSwapEvidence = answering(SimChangeEvidence.noChangeSince(hoursAgo(24 * 40 + 5)));
+        Response r = resource.retrieveDate(new SimSwapDateRequest(MSISDN_A), "m-4", "Bearer lab");
+        assertEquals(200, r.getStatus());
+        assertEquals("{\"latestSimChange\":null,\"monitoredPeriod\":40}", mapper.writeValueAsString(r.getEntity()));
+    }
+
+    @Test
+    void retrieveDate_noChangeObservedUnderADay_404() throws Exception {
+        resource.simSwapEvidence = answering(SimChangeEvidence.noChangeSince(hoursAgo(3)));
+        assertCamaraError(404, "IDENTIFIER_NOT_FOUND",
+                resource.retrieveDate(new SimSwapDateRequest(MSISDN_A), "m-5", "Bearer lab"));
+    }
+
+    @Test
+    void retrieveDate_noChangeObserved_cappedByTheOperatorWindow() throws Exception {
+        resource.monitoredPeriodDays = Optional.of(30);
+        resource.simSwapEvidence = answering(SimChangeEvidence.noChangeSince(hoursAgo(24 * 400)));
+        Response r = resource.retrieveDate(new SimSwapDateRequest(MSISDN_A), "m-6", "Bearer lab");
+        assertEquals(30, toJsonNode(r.getEntity()).get("monitoredPeriod").asInt());
+    }
+
     // ---- helpers ----
 
     /** A port whose full answer is fixed (the timestamp-only method is not the one asked). */

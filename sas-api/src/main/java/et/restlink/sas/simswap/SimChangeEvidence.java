@@ -24,16 +24,21 @@ import java.util.Objects;
  *       too).</li>
  *   <li>{@link State#NO_SIM} — the operator knows the number and no SIM was ever bound to
  *       it. An explicit answer of the evidence source, not an absence of one.</li>
+ *   <li>{@link State#MONITORED} — the network has watched the number since {@link #at()}
+ *       (the entitlement server's IMSI history) and saw no SIM change in that time. It says
+ *       nothing about what happened before: a question about a longer window has no
+ *       answer.</li>
  * </ul>
  */
 public record SimChangeEvidence(State state, Instant at) {
 
-    public enum State { NO_EVIDENCE, SIM_BOUND, NO_SIM }
+    public enum State { NO_EVIDENCE, SIM_BOUND, NO_SIM, MONITORED }
 
     public SimChangeEvidence {
         Objects.requireNonNull(state, "state");
-        if ((state == State.SIM_BOUND) != (at != null)) {
-            throw new IllegalArgumentException("a timestamp belongs to SIM_BOUND, and only to it");
+        boolean dated = state == State.SIM_BOUND || state == State.MONITORED;
+        if (dated != (at != null)) {
+            throw new IllegalArgumentException("a timestamp belongs to SIM_BOUND and MONITORED, and only to them");
         }
     }
 
@@ -43,6 +48,11 @@ public record SimChangeEvidence(State state, Instant at) {
 
     public static SimChangeEvidence boundSince(Instant at) {
         return new SimChangeEvidence(State.SIM_BOUND, Objects.requireNonNull(at, "at"));
+    }
+
+    /** No SIM change observed since {@code since}; nothing known about before it. */
+    public static SimChangeEvidence noChangeSince(Instant since) {
+        return new SimChangeEvidence(State.MONITORED, Objects.requireNonNull(since, "since"));
     }
 
     public static SimChangeEvidence neverAssociated() {

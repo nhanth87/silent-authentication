@@ -5,7 +5,8 @@
 Network-side **silent authentication** for Ethiopian banks (Restlink VAS above Ethio
 Telecom): prove that the phone currently on the network owns the claimed number —
 **no password re-entry, no SMS OTP** on the happy path — behind standard **CAMARA** APIs
-(Number Verification, SIM Swap, OTP SMS fallback, ICM OAuth).
+(Number Verification, SIM Swap, Device Swap, Call Forwarding Signal, Number Recycling,
+KYC Tenure, OTP SMS fallback, ICM OAuth).
 
 | Method | Root of trust | Needs cellular data? | Where it runs |
 |---|---|---|---|
@@ -24,7 +25,8 @@ Plan of record: [`docs/design/sas-layered-architecture.md`](docs/design/sas-laye
 
 ```
  bank backend / GSMA sandbox
-          │  CAMARA NBI: NV v2 · SIM Swap v2 · OTP SMS v1 · OAuth (CIBA, Auth Code+PKCE, JWT-bearer)
+          │  CAMARA NBI: NV v2 · SIM Swap v2 · Device Swap v1 · Call Forwarding Signal v0.5
+          │              Number Recycling v0.3 · KYC Tenure v0.3 · OTP SMS v1 · OAuth (CIBA, Auth Code+PKCE, JWT-bearer)
           ▼
  ┌─────────────────────────── sas-camara (sas-host, :8085) ───────────────────────────┐
  │ CAMARA API gateway: OAuth AS (ES256), CAMARA APIs, consent, assurance scoring, CDR  │
@@ -72,7 +74,7 @@ contract parity) and by `scripts/check-dependency-boundary.sh` / `check-no-sctp.
 | `sdk/ue-android/` | Android SDK, CAMARA NV v2 device side: `NumberVerification` sends the `prompt=none` authorization over a `requestNetwork(CELLULAR)` network (works with Wi-Fi up); TS.43 operator-token path; QR claim; session tuple. |
 | `sdk/ue-ios/` | Swift SDK, CAMARA NV v2 device side: `NumberVerification` over `NWConnection` pinned to `.cellular` (URLSession cannot pin); QR claim over cellular; `AppClipInvocation` for App Clips. |
 | `sdk/ue-web/` | Browser SDK: silent `prompt=none` authorization + callback parsing, Digital Credentials API for a SIM credential, QR-or-link hand-off (`/hand-off`), session tuple. |
-| `sdk/bank-backend/` | **Customer backend** for CAMARA NV v2 and SIM Swap v2 (Java 25): PKCE + state + nonce, `private_key_jwt`, DPoP, Authorization Code / CIBA / JWT bearer, `/verify` (plain + hashed), `/device-phone-number`, SIM Swap `/check` + `/retrieve-date`. |
+| `sdk/bank-backend/` | **Customer backend** for CAMARA NV v2 and SIM Swap v2 (Java 25): PKCE + state + nonce, `private_key_jwt`, DPoP, Authorization Code / CIBA / JWT bearer, `/verify` (plain + hashed), `/device-phone-number`, SIM Swap `/check` + `/retrieve-date`, Device Swap, Call Forwarding Signal, Number Recycling, KYC Tenure, and `riskSignals` (the login-time bundle). |
 
 ### Tooling, gates and documents
 
@@ -152,6 +154,7 @@ mvn -o -f sdk/pom.xml test               # ue-android + bank-backend, JDK 25 (mi
 ./scripts/sdk-nv2-e2e.sh                 # device SDKs vs the packaged dists
 ./scripts/camara-nv2-conformance.sh      # CAMARA NV v2 Phase 2 + SIM Swap v2: 57 checks vs the packaged dists
 ./scripts/ts43-conformance.sh            # GSMA TS.43 wire, Android-shaped client vs the packaged sas-ecs: 65 checks
+./scripts/fraud-signals-smoke.sh         # SIM/Device Swap, Call Forwarding, Number Recycling, Tenure via both binaries + HLR sim
 ```
 
 See [`docs/design/cellular-bearer-login.md`](docs/design/cellular-bearer-login.md).
@@ -217,7 +220,12 @@ python3 slides/scripts/build_pptx_v3.py      # Mix v3; v2/v1 use build_pptx_v2.p
       MAP/Diameter, TS.43 and token redemption (durable ledger).
 - [x] CAMARA NV v2.1.0 (incl. Authorization Code + PKCE, ES256 tokens), SIM Swap v2.1.0,
       OTP SMS v1.1.1 (lab sender, prod off), ICM OAuth (CIBA, client credentials, JWT bearer).
-- [x] Subscriber exposure API v1.0.0 (3GPP-inspired), contract tests + gate H28.
+- [x] Subscriber exposure API v1.2.0 (3GPP-inspired), contract tests + gate H28.
+- [x] Fraud signals (2026-12-15, `docs/design/fraud-signal-apis.md`): CAMARA Device Swap 1.1.0,
+      Call Forwarding Signal 0.5.0, Number Recycling 0.3.0, KYC Tenure 0.3.0; SIM and device
+      change from sas-ecs histories (MAP SendIMSI, ATI IMEI to the own HLR as an allow-listed
+      gsmSCF), forwarding from ATSI; OTP not texted after a fresh SIM swap; bank-backend
+      `riskSignals`. Still open: a real HLR, an operator SIM-records and BSS source.
 - [ ] **M4** — mTLS + certificate-bound client credentials on the exposure hop; until then
       the prod profile keeps the exposure surface off, so the pair is not production-deployable.
 - [x] EAP-AKA codec to RFC 4187; `/ts43` → GSMA TS.43 v13.0 wire + abuse controls (2026-12-09,

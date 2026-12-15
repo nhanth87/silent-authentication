@@ -150,6 +150,19 @@ class ExposureAdaptersTest {
     }
 
     @Test
+    void aHistoryWithoutAChangeIsMonitoredAndCountsOnlyAfterTheCooldown() {
+        Instant since = NOW.minus(java.time.Duration.ofHours(30));
+        ExposureOutcome<SimChangeInfo> quiet = ExposureOutcome.ok(
+                SimChangeInfo.monitored("251911111111", since.toString(), NOW.toString(), "IMSI_HISTORY"));
+        assertEquals(SimChangeEvidence.noChangeSince(since), ExposureAdapters.simChangeEvidence(quiet));
+        assertTrue(ExposureAdapters.evidence(monitoring(true, "636", "01", 5), quiet, NOW, HOME).notSimSwapped());
+        ExposureOutcome<SimChangeInfo> fresh = ExposureOutcome.ok(SimChangeInfo.monitored("251911111111",
+                NOW.minus(java.time.Duration.ofHours(2)).toString(), NOW.toString(), "IMSI_HISTORY"));
+        assertFalse(ExposureAdapters.evidence(monitoring(true, "636", "01", 5), fresh, NOW, HOME).notSimSwapped(),
+                "two hours of history do not cover the 24 h cooldown");
+    }
+
+    @Test
     void aSimChangeAnswerThatIsNeitherShapeIsNoEvidence() {
         String at = "2026-09-01T10:00:00Z";
         assertEquals(SimChangeEvidence.noEvidence(), ExposureAdapters.simChangeEvidence(answer(at, false)),

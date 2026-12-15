@@ -119,6 +119,36 @@ public class OtpSmsResource {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    /**
+     * The SIM-change gate before a code is texted ({@code sas.otp.sim-change-block-hours}):
+     * the reason to hold the send, or {@code null} to send. A SIM bound within the window
+     * holds it; a history that watched the whole window without a change, or a number never
+     * given a SIM, does not; no answer holds it only with {@code sim-change-on-unknown=block}.
+     */
+    String simChangeHold(String msisdn) {
+        int hours = otpConfig.simChangeBlockHours();
+        if (hours <= 0) {
+            return null;
+        }
+        et.restlink.sas.simswap.SimChangeEvidence e;
+        try {
+            e = simChange == null ? null : simChange.simChange(msisdn);
+        } catch (RuntimeException ex) {
+            e = null;
+        }
+        java.time.Instant from = java.time.Instant.now().minus(java.time.Duration.ofHours(hours));
+        boolean unknown = e == null
+                || e.state() == et.restlink.sas.simswap.SimChangeEvidence.State.NO_EVIDENCE
+                || (e.state() == et.restlink.sas.simswap.SimChangeEvidence.State.MONITORED && e.at().isAfter(from));
+        if (unknown) {
+            return otpConfig.blockOnUnknownSimChange() ? "the SIM-change state of the number is unknown" : null;
+        }
+        if (e.state() == et.restlink.sas.simswap.SimChangeEvidence.State.SIM_BOUND && !e.at().isBefore(from)) {
+            return "the SIM changed within the last " + hours + " hours";
+        }
+        return null;
+    }
+
     @Inject
     OtpConfig otpConfig;
 
@@ -127,6 +157,10 @@ public class OtpSmsResource {
 
     @Inject
     SmsDeliveryPort smsDelivery;
+
+    /** SIM-change evidence for the send gate; null (unit tests, nothing wired) = no answer. */
+    @Inject
+    et.restlink.sas.simswap.SimSwapQueryPort simChange;
 
     @Inject
     TokenValidator tokenValidator;
@@ -234,6 +268,14 @@ public class OtpSmsResource {
                     mask(msisdn), otpConfig.maxCodesPerNumber(), otpConfig.rateWindowSeconds());
             return error(403, CODE_MAX_OTP_CODES_EXCEEDED,
                     "too many OTPs have been requested for this MSISDN — try later", correlator);
+        }
+
+        String held = simChangeHold(msisdn);
+        if (held != null) {
+            audit.detail("simChangeGate", held);
+            LOG.warn("[SAS] /send-code msisdn={} not sent: {}", mask(msisdn), held);
+            return error(403, CODE_PHONE_NUMBER_BLOCKED,
+                    "no code is sent to this number now: " + held, correlator);
         }
 
         String code = generateCode(otpConfig.codeLength());

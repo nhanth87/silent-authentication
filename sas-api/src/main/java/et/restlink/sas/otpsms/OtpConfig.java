@@ -66,6 +66,18 @@ public class OtpConfig {
     @ConfigProperty(name = "sas.otp.rate-window-seconds", defaultValue = "3600")
     long rateWindowSeconds;
 
+    /**
+     * No code is texted to a number whose SIM changed within this many hours: a fresh SIM
+     * swap is how one-time codes are stolen (ENISA 2021; CAMARA white paper, 24 to 72 h).
+     * 0 turns the gate off.
+     */
+    @ConfigProperty(name = "sas.otp.sim-change-block-hours", defaultValue = "72")
+    int simChangeBlockHours;
+
+    /** What the gate does when the SIM-change evidence has no answer: {@code allow} or {@code block}. */
+    @ConfigProperty(name = "sas.otp.sim-change-on-unknown", defaultValue = "allow")
+    String simChangeOnUnknown;
+
     /** Master switch: the endpoints answer {@code 404 NOT_FOUND} when off. */
     public boolean enabled() {
         return parseToggle(enabledRaw);
@@ -104,6 +116,16 @@ public class OtpConfig {
     /** Sliding window for the per-MSISDN send limit, in seconds. */
     public long rateWindowSeconds() {
         return clamp(rateWindowSeconds, 60L, 86_400L, 3600L);
+    }
+
+    /** SIM-change gate window in hours; 0 = off; a value outside 0..2400 keeps the default 72. */
+    public int simChangeBlockHours() {
+        return clamp(simChangeBlockHours, 0, 2400, 72);
+    }
+
+    /** True when an unanswered SIM-change lookup blocks the send. Anything but {@code block} allows. */
+    public boolean blockOnUnknownSimChange() {
+        return simChangeOnUnknown != null && "block".equalsIgnoreCase(simChangeOnUnknown.trim());
     }
 
     private static int clamp(int value, int min, int max, int dflt) {

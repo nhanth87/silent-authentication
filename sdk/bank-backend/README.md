@@ -37,6 +37,13 @@ boolean verified = nv.verify(done.token(), claimedNumber);   // or verifyHashed(
 | `devicePhoneNumber` | `GET /number-verification/v2/device-phone-number` |
 | `simSwapCheck(token[, phoneNumber], maxAgeHours)` | `POST /sim-swap/v2/check {maxAge}` (1 to 2400 h) → `swapped`; `phoneNumber` only with a 2-legged token |
 | `simSwapRetrieveDate(token, phoneNumber)` | `POST /sim-swap/v2/retrieve-date` → `SimSwapDate(latestSimChange, monitoredPeriod)` |
+| `deviceSwapCheck(token[, phoneNumber], maxAgeHours)` | `POST /device-swap/v1/check {maxAge}` → `swapped`: the handset behind the number changed (IMEI; a new software version is not a change) |
+| `deviceSwapRetrieveDate(token, phoneNumber)` | `POST /device-swap/v1/retrieve-date` → `DeviceSwapDate(latestDeviceChange, monitoredPeriod)` |
+| `unconditionalForwardingActive(token, phoneNumber)` | `POST /call-forwarding-signal/v0.5/check-unconditional-forwarding` → `active` |
+| `callForwardings(token, phoneNumber)` | `POST /call-forwarding-signal/v0.5/retrieve-forwardings` → `["unconditional", "conditional_busy", …]` or `["inactive"]` |
+| `numberRecycled(token, phoneNumber, specifiedDate)` | `POST /number-recycling/v0.3/check` → `phoneNumberRecycled`: the number went to another contract holder after that day |
+| `kycTenure(token, phoneNumber, tenureDate)` | `POST /kyc-tenure/v0.3/check-tenure` → `Tenure(tenureDateCheck, contractType)` |
+| `riskSignals(phoneNumber, simSwapHours, deviceSwapHours)` | SIM Swap check, Device Swap check and unconditional forwarding, one `clientCredentials` token each → `RiskSignals(simSwapped, deviceSwapped, unconditionalForwarding)`; a check without an answer is `null` |
 
 **Which token for which call.** Number Verification needs a token bound to the line: an
 authorization code from the device (v1, network-based), or `ciba` / `jwtBearer` with
@@ -51,6 +58,64 @@ As an alternative 3-legged form, SIM Swap uses the same login: `start(session, n
 `SCOPE_SIM_SWAP_RETRIEVE_DATE`), the device SDK runs the URL over cellular, then
 `complete()` gives the token for the call. A token is good for one CAMARA call.
 
+### Fraud signals: Device Swap, Call Forwarding, Number Recycling, KYC Tenure
+
+These APIs ask about a number the bank already trusts, so they take 2-legged tokens
+(`clientCredentials(scope)`) and the number in the body. A token serves one call. Register the
+bank's client for the `client_credentials` grant and these scopes:
+
+| Scope | Method |
+|---|---|
+| `sim-swap:check`, `sim-swap:retrieve-date` | `simSwapCheck`, `simSwapRetrieveDate` |
+| `device-swap:check`, `device-swap:retrieve-date` | `deviceSwapCheck`, `deviceSwapRetrieveDate` |
+| `call-forwarding-signal:unconditional-forwarding:check` | `unconditionalForwardingActive` |
+| `call-forwarding-signal:forwardings:retrieve` | `callForwardings` |
+| `number-recycling:check` | `numberRecycled` |
+| `kyc-tenure:check-tenure` | `kycTenure` |
+
+At login, after Number Verification answered `true`:
+
+```java
+NumberVerificationBackend.RiskSignals r = nv.riskSignals(phone, 72, 48);
+if (r.anyRaised()) {
+    // SIM changed within 72 h, handset changed within 48 h, or every call is forwarded:
+    // hold the login and ask for another factor; never send an SMS or voice code to a
+    // number with unconditional forwarding on.
+} else if (!r.allClear()) {
+    // A check had no answer (null): not "all clear". Allow the login if your policy
+    // accepts Number Verification alone, but step up before any payment.
+} else {
+    // All three answered false.
+}
+```
+
+| Signal | `true` | `false` | `null` (no answer) |
+|---|---|---|---|
+| `simSwapped` | hold: a fresh SIM is how codes are stolen | clear | unknown: step up for payments |
+| `deviceSwapped` | hold: same number, new handset (a lost or stolen phone too) | clear | unknown, e.g. the operator has watched the number for less than the window |
+| `unconditionalForwarding` | hold; no voice or SMS code | clear | unknown |
+
+At onboarding or account recovery, with dates the bank keeps:
+
+```java
+// Has the number changed hands since we last verified it?
+boolean recycled = nv.numberRecycled(nv.clientCredentials(NumberVerificationBackend.SCOPE_NUMBER_RECYCLING_CHECK),
+        phone, lastVerifiedDate);
+// Has the line been active with the operator for at least six months?
+NumberVerificationBackend.Tenure t = nv.kycTenure(
+        nv.clientCredentials(NumberVerificationBackend.SCOPE_KYC_TENURE_CHECK), phone, LocalDate.now().minusMonths(6));
+```
+
+`recycled == true`: do not send anything to the number until the customer proves it again.
+`t.tenureDateCheck() == false`: a new line, weigh it in the onboarding risk score.
+A date the operator cannot evaluate (too old, or in the future) is `NvApiException` with code
+`OUT_OF_RANGE`; a number without a record is `IDENTIFIER_NOT_FOUND`.
+
+What the answers mean and where the operator gets them: [`docs/design/fraud-signal-apis.md`](../../docs/design/fraud-signal-apis.md).
+The demo bank (`demo/server/DemoBank.java`) runs `riskSignals` after every phone login; the
+Android emulator run shows it holding a login after a device swap and after call forwarding
+(`CORE=full SIM_CHANGE=random-old scripts/android-demo-e2e.sh`, scenarios E and F).
+
 Rules the SDK enforces:
 
 - **No shared secret anywhere.** Client authentication is `private_key_jwt`: the
@@ -61,7 +126,8 @@ Rules the SDK enforces:
 - **DPoP.** A DPoP-bound token always goes out with `Authorization: DPoP` and a
   fresh proof carrying `ath`. If the provider answers with a Bearer token, the SDK
   keeps it as Bearer (CAMARA: DPoP support is the provider's choice).
-- **Strict verdict.** `verify` and `simSwapCheck` are true only for an explicit `true`. Any other
+- **Strict verdict.** `verify`, `simSwapCheck`, `deviceSwapCheck`, `unconditionalForwardingActive`,
+  `numberRecycled` and `kycTenure` read only an explicit boolean. Any other
   answer is false or an `NvApiException` carrying the CAMARA or OAuth code.
 - **Nothing is logged.** `AccessToken.toString()` redacts the token.
 - **Per-instance state.** `PendingAuthorizations` lives in memory, one per

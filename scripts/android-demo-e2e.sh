@@ -34,6 +34,9 @@
 #   A  SIM number, mobile data on      -> gx: verified via the mobile network
 #                                         full: not verified (SIM_SWAP_SUSPECT, fail closed);
 #                                         full + SIM_CHANGE=random-old: verified
+#   E  same SIM, another handset       -> full + SIM_CHANGE=random-old only: the bank's Device Swap
+#                                         check (48 h) holds the login: refused (risk:device_swapped)
+#   F  + calls forwarded (CFU on)      -> held: risk:device_swapped,call_forwarding; CFU off after
 #   B  another number                  -> not verified
 #   C  mobile data off                 -> no cellular, OTP fallback, nothing sent over Wi-Fi
 #   D  PCRF simulator down             -> fail closed, never verified
@@ -210,7 +213,7 @@ emulator_ready() { # once: boot, radio, app; saves the snapshot after a cold boo
 }
 
 # ---------------------------------------------------------------- server side
-CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:openid:params:grant-type:ciba"],"redirect_uris":["https://bank.example/cb"],"scopes":["number-verification:verify","number-verification:device-phone-number:read","sim-swap:check"],"purposes":["dpv:FraudPreventionAndDetection"]}]}'
+CLIENTS='{"clients":[{"client_id":"bank-lab","token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:openid:params:grant-type:ciba","client_credentials"],"redirect_uris":["https://bank.example/cb"],"scopes":["number-verification:verify","number-verification:device-phone-number:read","sim-swap:check","device-swap:check","call-forwarding-signal:unconditional-forwarding:check"],"purposes":["dpv:FraudPreventionAndDetection"]}]}'
 
 up() { # url [seconds]
   until_true $(( ${2:-90} * 4 )) curl -fs -o /dev/null "$1" && return 0
@@ -244,7 +247,9 @@ stack_up() { # profile
   up http://127.0.0.1:28086/
   if [[ "$core" == full ]]; then up http://127.0.0.1:8087/health; up http://127.0.0.1:8086/; fi
   # stale-after-ms=5000 (default 60000): scenario D must not be answered from A's cached binding.
+  # A fresh identity history per profile: a device swap of an earlier run must not leak in.
   start ecs env -C "$ROOT/dist-ecs" SAS_LOG_DIR="$LOGS/ecs-logs" "${ecs_core[@]}" \
+    QUARKUS_DATASOURCE_JDBC_URL="jdbc:h2:file:$LOGS/ecs-db/ecs-db;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH" \
     SAS_JAVA_OPTS="-Dsas.transport.resolver=sd -Dsas.transport.sd.peer-port=3870 -Dsas.transport.sd.stale-after-ms=5000" \
     ./run.sh
   up http://127.0.0.1:8095/entitlement/status 120
@@ -326,6 +331,20 @@ scenarios() { # profile
         "Not verified: the network could not confirm +251911111111"
   fi
   local a_ts=$(date +%s)
+  if [[ "$core" == full && "$SIM_CHANGE" == random-old ]]; then
+    # Login-time fraud signals (bank side, 2-legged tokens): the HLR simulator changes the
+    # network under the same SIM, the bank holds the login. A saw the first handset (IMEI
+    # history starts there).
+    hlr() { curl -fsS -o /dev/null -X POST http://127.0.0.1:8087/subscriber -H 'Content-Type: application/json' -d "$1"; }
+    hlr '{"msisdn":"+251911111111","imei":"354000000000017"}'
+    run "$core" E "same SIM in another handset (device swap)" +251911111111 \
+        "The operator refused (risk:device_swapped)"
+    hlr '{"msisdn":"+251911111111","cfu":true}'
+    run "$core" F "calls forwarded unconditionally" +251911111111 \
+        "The operator refused (risk:device_swapped,call_forwarding)"
+    hlr '{"msisdn":"+251911111111","cfu":false}'
+    a_ts=$(date +%s)
+  fi
   run "$core" B "another number" +251922222222 "Not verified"
   adb shell svc data disable
   until_true 80 wifi_only_default || { echo "Wi-Fi never became the only default network" >> "$LOGS/scenarios.log"; }
@@ -351,7 +370,7 @@ iso_time() { sed -E 's/^[0-9-]+T([0-9:]+\.[0-9]{3})[0-9]*[+-][0-9]+/\1/'; }
 summary() { # profile
   local core=$1 s
   echo "Android demo E2E, CORE=$core — $(date -Is)   (warm-up ended $WARMUP_END; scenario times in logs/scenarios.log)"
-  for s in A B C D pcap; do echo "  $s  ${RESULT[$core.$s]:-not run}"; done
+  for s in A E F B C D pcap; do echo "  $s  ${RESULT[$core.$s]:-not run}"; done
   echo
   echo "== host-lo.pcap: HTTP, time-ordered (query strings cut: they carry the one-time code/state)"
   tshark -r "$P_OUT/host-lo.pcap" "${TS[@]}" -Y 'http.request or http.response' -T fields -E separator=' ' \
@@ -398,13 +417,15 @@ for core in "${PROFILES[@]}"; do
   scenarios "$core"
   stop_pids
   kill "$TCPDUMP" 2>/dev/null; wait "$TCPDUMP" 2>/dev/null; TCPDUMP=""
-  # Evidence check on the guest capture (cellular LAN only): A, B, D each sent /authorize
-  # over cellular, C sent nothing, and no bank call (/nv/*) used cellular, i.e. Wi-Fi was
-  # the default route throughout.
+  # Evidence check on the guest capture (cellular LAN only): A, B, D (and E, F when they ran)
+  # each sent /authorize over cellular, C sent nothing, and no bank call (/nv/*) used
+  # cellular, i.e. Wi-Fi was the default route throughout.
+  want_auth=3
+  [[ -n "${RESULT[$core.E]:-}" ]] && want_auth=5
   n_auth=$(tshark -r "$P_OUT/emulator.pcap" -Y 'http.request and http.request.uri contains "/authorize"' 2>/dev/null | wc -l)
   n_bank=$(tshark -r "$P_OUT/emulator.pcap" -Y 'http.request and http.request.uri contains "/nv/"' 2>/dev/null | wc -l)
-  if [[ "$n_auth" == 3 && "$n_bank" == 0 ]]; then pcap_check="PASS"; else pcap_check="FAIL"; rc=1; fi
-  RESULT[$core.pcap]="$pcap_check  emulator.pcap: /authorize over cellular=$n_auth (want 3), bank calls over cellular=$n_bank (want 0)"
+  if [[ "$n_auth" == "$want_auth" && "$n_bank" == 0 ]]; then pcap_check="PASS"; else pcap_check="FAIL"; rc=1; fi
+  RESULT[$core.pcap]="$pcap_check  emulator.pcap: /authorize over cellular=$n_auth (want $want_auth), bank calls over cellular=$n_bank (want 0)"
   phase "[$core] ${RESULT[$core.pcap]}"
   summary "$core" > "$P_OUT/summary.txt"
   phase "[$core] done"

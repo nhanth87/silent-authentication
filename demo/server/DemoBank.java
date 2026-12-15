@@ -42,6 +42,13 @@ import java.util.regex.Pattern;
  * simswap-date use CAMARA SIM Swap v2 instead: {@code POST /check {maxAge}} (a recent swap
  * blocks the login: error sim_swapped_recently) and {@code POST /retrieve-date}.
  *
+ * After a phone-mode login the number is verified, the bank runs the login-time fraud
+ * signals on it with 2-legged tokens ({@code NumberVerificationBackend.riskSignals}): SIM
+ * Swap {@value #SIM_SWAP_HOURS} h, Device Swap {@value #DEVICE_SWAP_HOURS} h and unconditional
+ * call forwarding. A raised signal holds the login ({@code "error":"risk:<signals>"}, the app
+ * offers OTP); a signal the operator cannot answer is logged and does not hold it, because
+ * Number Verification has already proved the number. {@code -Ddemo.risk=false} turns this off.
+ *
  * The PKCE verifier and the state stay here; the app only carries the URL and
  * hands back the code. The authorize endpoint is the one the DEVICE reaches
  * (the emulator sees the host as 10.0.2.2, through edge-sim); /token and the
@@ -56,6 +63,9 @@ public class DemoBank {
     static final String CAMARA = System.getProperty("demo.camara", "http://127.0.0.1:8085");
     /** Listen address; the screencast also binds a namespace-only address for its own probes. */
     static final String BIND = System.getProperty("demo.bind", "127.0.0.1");
+    static final boolean RISK = Boolean.parseBoolean(System.getProperty("demo.risk", "true"));
+    static final int SIM_SWAP_HOURS = 72;
+    static final int DEVICE_SWAP_HOURS = 48;
 
     public static void main(String[] args) throws IOException {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8092;
@@ -129,6 +139,14 @@ public class DemoBank {
                     default -> nv.verify(token, phone);
                 };
                 System.out.println("[demo-bank] complete: " + op + " -> verified=" + verified);
+                if (verified && RISK && op.equals("phone")) {
+                    String held = risk(nv, phone);
+                    if (held != null) {
+                        reply(ex, 200, "{\"verified\":false,\"error\":\"risk:" + held + "\",\"operation\":\"" + op
+                                + "\"}");
+                        return;
+                    }
+                }
                 reply(ex, 200, "{\"verified\":" + verified + ",\"operation\":\"" + op + "\"}");
             } catch (NvApiException e) {
                 System.out.println("[demo-bank] complete: refused " + e.status() + " " + e.code());
@@ -143,6 +161,27 @@ public class DemoBank {
         });
         server.start();
         System.out.println("[demo-bank] :" + port + "  authorize(device)=" + AUTHORIZE + "  camara(host)=" + CAMARA);
+    }
+
+    /** The raised signals, comma-separated, or null when none is raised. */
+    static String risk(NumberVerificationBackend nv, String phone) throws InterruptedException {
+        NumberVerificationBackend.RiskSignals r = nv.riskSignals(phone, SIM_SWAP_HOURS, DEVICE_SWAP_HOURS);
+        System.out.println("[demo-bank] risk: simSwapped=" + r.simSwapped() + " deviceSwapped=" + r.deviceSwapped()
+                + " unconditionalForwarding=" + r.unconditionalForwarding());
+        if (!r.anyRaised()) {
+            return null;
+        }
+        java.util.List<String> up = new java.util.ArrayList<>();
+        if (Boolean.TRUE.equals(r.simSwapped())) {
+            up.add("sim_swapped");
+        }
+        if (Boolean.TRUE.equals(r.deviceSwapped())) {
+            up.add("device_swapped");
+        }
+        if (Boolean.TRUE.equals(r.unconditionalForwarding())) {
+            up.add("call_forwarding");
+        }
+        return String.join(",", up);
     }
 
     /** CAMARA SIM Swap v2 with the login's token: check (a recent swap blocks the login) or retrieve-date. */

@@ -173,6 +173,36 @@ gates:
             - '@Path("/sim-swap/v2")'
             - '@Path("/check")'
             - '@Path("/retrieve-date")'
+        - path: sas-api/src/main/java/et/restlink/sas/signals/DeviceSwapResource.java
+          label: Device Swap endpoints
+          tokens:
+            - '@Path("/device-swap/v1")'
+            - '@Path("/check")'
+            - '@Path("/retrieve-date")'
+            - 'SCOPE_CHECK = "device-swap:check"'
+        - path: sas-api/src/main/java/et/restlink/sas/signals/CallForwardingSignalResource.java
+          label: Call Forwarding Signal endpoints
+          tokens:
+            - '@Path("/call-forwarding-signal/v0.5")'
+            - '@Path("/check-unconditional-forwarding")'
+            - '@Path("/retrieve-forwardings")'
+        - path: sas-api/src/main/java/et/restlink/sas/signals/NumberRecyclingResource.java
+          label: Number Recycling endpoint
+          tokens:
+            - '@Path("/number-recycling/v0.3")'
+            - '@Path("/check")'
+        - path: sas-api/src/main/java/et/restlink/sas/signals/KycTenureResource.java
+          label: KYC Tenure endpoint
+          tokens:
+            - '@Path("/kyc-tenure/v0.3")'
+            - '@Path("/check-tenure")'
+        - path: sas-api/src/main/java/et/restlink/sas/signals/SignalResource.java
+          label: fraud-signal gates (subject, single use, tenant)
+          tokens:
+            - 'CODE_UNNECESSARY_IDENTIFIER'
+            - 'CODE_MISSING_IDENTIFIER'
+            - 'accessTokens.markConsumed('
+            - 'tenants.checkAndIncrement('
         - path: sas-api/src/main/java/et/restlink/sas/otpsms/OtpSmsResource.java
           label: OTP SMS endpoints
           tokens:
@@ -596,10 +626,12 @@ gates:
           only_in:
             - sas-subscriber-exposure/src/main/java/et/restlink/sas/exposure/SessionTupleResource.java
             # layered ADR §2: the non-SBB callers of the exposure client (network anchor,
-            # operator-token redemption, SIM Swap evidence) reach it through the seam.
+            # operator-token redemption, SIM Swap evidence, and the fraud-signal evidence of
+            # Device Swap / Call Forwarding / Number Recycling / Tenure) reach it through the seam.
             - sas-api/src/main/java/et/restlink/sas/oauth/AuthorizationRequestService.java
             - sas-api/src/main/java/et/restlink/sas/oauth/OperatorTokenAnchor.java
             - sas-host/src/main/java/et/restlink/sas/simswap/HostSimSwapEvidence.java
+            - sas-host/src/main/java/et/restlink/sas/signals/HostNetworkSignals.java
       poms: ["pom.xml", "sas-common/pom.xml", "sas-token/pom.xml", "sas-subscriber-api/pom.xml",
              "sas-operator-adapter/pom.xml",
              "sas-api/pom.xml", "sas-entitlement/pom.xml", "sas-subscriber-exposure/pom.xml",

@@ -372,3 +372,18 @@ GetPhoneNumber for the server). Details: `docs/design/ts43-conformance-matrix.md
 - **Also.** A gate counted a private helper as an interface operation (H28); count with the
   member's position, not only its type. A persisted history makes a smoke depend on the
   previous run: start every smoke from a clean store.
+
+## 2026-12-15 — a history that starts today cannot say "not swapped"
+
+- **What happened.** SIM and device change now come from histories sas-ecs builds itself
+  (SendIMSI answers, ATI IMEIs). The first answer for a number is "no change since now". Read
+  as `swapped:false`, it would clear every number the operator had never looked at.
+- **Fix.** The quiet history is a third answer (`monitoredSince` → `SimChangeEvidence.MONITORED`,
+  `ChangeEvidence.MONITORED`). `/check` says `false` only when the quiet period covers the
+  whole `maxAge`, else `404`; `/retrieve-date` answers `null` + `monitoredPeriod` from one
+  whole day on. The verifier counts it only once it covers the 24 h cooldown.
+- **Also.** A CAMARA token serves one call, so a bank that checks three signals at login
+  needs three tokens: the SDK's `riskSignals` takes one 2-legged token per check. On the
+  emulator run a Gx/Sd lookup answered after 257 ms but the 300 ms resolver budget was gone
+  at 316 ms (the ECS spent 130 ms before sending the CCR while the host was loaded): the login
+  failed closed, as designed. Do not widen the budget to make a loaded lab green; rerun.

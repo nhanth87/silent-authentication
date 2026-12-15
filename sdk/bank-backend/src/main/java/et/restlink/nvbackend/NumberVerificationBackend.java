@@ -16,10 +16,12 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -38,6 +40,14 @@ import java.util.UUID;
  *     devicePhoneNumber(t)  → GET  /number-verification/v2/device-phone-number
  *     simSwapCheck(t, h)    → POST /sim-swap/v2/check {maxAge}              {swapped}
  *     simSwapRetrieveDate(t)→ POST /sim-swap/v2/retrieve-date               {latestSimChange}
+ *  5  fraud signals, usually with a 2-legged clientCredentials token and the number:
+ *     deviceSwapCheck(t, n, h)          → POST /device-swap/v1/check                 {swapped}
+ *     deviceSwapRetrieveDate(t, n)      → POST /device-swap/v1/retrieve-date         {latestDeviceChange}
+ *     unconditionalForwardingActive(t,n)→ POST /call-forwarding-signal/v0.5/check-unconditional-forwarding
+ *     callForwardings(t, n)             → POST /call-forwarding-signal/v0.5/retrieve-forwardings
+ *     numberRecycled(t, n, date)        → POST /number-recycling/v0.3/check          {phoneNumberRecycled}
+ *     kycTenure(t, n, date)             → POST /kyc-tenure/v0.3/check-tenure         {tenureDateCheck}
+ *     riskSignals(n, simH, deviceH)     → the three login checks, one token each; null = unknown
  *  alt  ciba(loginHint)     → /bc-authorize + poll /token  (operatortoken:, ipport:, tel:)
  *  alt  jwtBearer(subject)  → /token grant_type=jwt-bearer  (operatortoken:, tel:)
  *  alt  verifyWithOperatorToken(tk, number) → jwtBearer(operatortoken:tk) + verify
@@ -63,6 +73,13 @@ public final class NumberVerificationBackend {
     public static final String SCOPE_SIM_SWAP_RETRIEVE_DATE = "sim-swap:retrieve-date";
     /** CAMARA SIM Swap v2 {@code maxAge} upper bound, in hours. */
     public static final int SIM_SWAP_MAX_AGE_LIMIT = 2400;
+    public static final String SCOPE_DEVICE_SWAP_CHECK = "device-swap:check";
+    public static final String SCOPE_DEVICE_SWAP_RETRIEVE_DATE = "device-swap:retrieve-date";
+    public static final String SCOPE_UNCONDITIONAL_FORWARDING_CHECK =
+            "call-forwarding-signal:unconditional-forwarding:check";
+    public static final String SCOPE_FORWARDINGS_RETRIEVE = "call-forwarding-signal:forwardings:retrieve";
+    public static final String SCOPE_NUMBER_RECYCLING_CHECK = "number-recycling:check";
+    public static final String SCOPE_KYC_TENURE_CHECK = "kyc-tenure:check-tenure";
     static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
     static final String JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
     static final String CIBA_GRANT = "urn:openid:params:grant-type:ciba";
@@ -110,6 +127,34 @@ public final class NumberVerificationBackend {
      * {@code monitoredPeriod} (days the provider keeps SIM-change history) is null when not sent.
      */
     public record SimSwapDate(Instant latestSimChange, Integer monitoredPeriod) {}
+
+    /**
+     * {@code latestDeviceChange} is the instant of the latest device swap, or null; with a
+     * null date, {@code monitoredPeriod} = N reads "no device change in the last N days".
+     */
+    public record DeviceSwapDate(Instant latestDeviceChange, Integer monitoredPeriod) {}
+
+    /** KYC Tenure answer; {@code contractType} is PAYG, PAYM, Business or null. */
+    public record Tenure(boolean tenureDateCheck, String contractType) {}
+
+    /**
+     * The three login-time fraud signals. Each is TRUE, FALSE, or null when the provider could
+     * not answer (404, any other error, no evidence): null is never "all clear".
+     */
+    public record RiskSignals(Boolean simSwapped, Boolean deviceSwapped, Boolean unconditionalForwarding) {
+
+        /** A signal is up: hold the login (step up, or refuse a transfer). */
+        public boolean anyRaised() {
+            return Boolean.TRUE.equals(simSwapped) || Boolean.TRUE.equals(deviceSwapped)
+                    || Boolean.TRUE.equals(unconditionalForwarding);
+        }
+
+        /** Every signal answered FALSE: the only state that may skip a step-up. */
+        public boolean allClear() {
+            return Boolean.FALSE.equals(simSwapped) && Boolean.FALSE.equals(deviceSwapped)
+                    && Boolean.FALSE.equals(unconditionalForwarding);
+        }
+    }
 
     private final Config config;
     private final PendingAuthorizations pending;
@@ -358,7 +403,185 @@ public final class NumberVerificationBackend {
 
     private Map<String, String> simSwapCall(AccessToken token, String operation, String phoneNumber, String extra)
             throws IOException, InterruptedException {
-        String url = config.apiRoot() + "/sim-swap/v2/" + operation;
+        return camaraCall(token, "/sim-swap/v2/" + operation, phoneNumber, extra);
+    }
+
+    // -------------------------------------------------------------- Device Swap 1.1.0
+
+    /** {@code POST /device-swap/v1/check} with the number the 3-legged token names. */
+    public boolean deviceSwapCheck(AccessToken token, int maxAgeHours) throws IOException, InterruptedException {
+        return deviceSwapCheck(token, null, maxAgeHours);
+    }
+
+    /**
+     * {@code POST /device-swap/v1/check {maxAge}}: true when the phone (IMEI, software version
+     * aside) behind the number changed within the last {@code maxAgeHours} hours (1 to 2400).
+     * {@code phoneNumber} only with a 2-legged token, otherwise null.
+     *
+     * @throws NvApiException the CAMARA error ({@code IDENTIFIER_NOT_FOUND} also when the
+     *                        provider's history does not cover the window), or
+     *                        {@code invalid_response}: never read as "not swapped"
+     */
+    public boolean deviceSwapCheck(AccessToken token, String phoneNumber, int maxAgeHours)
+            throws IOException, InterruptedException {
+        if (maxAgeHours < 1 || maxAgeHours > SIM_SWAP_MAX_AGE_LIMIT) {
+            throw new IllegalArgumentException("maxAge must be between 1 and " + SIM_SWAP_MAX_AGE_LIMIT + " hours");
+        }
+        return bool(camaraCall(token, "/device-swap/v1/check", phoneNumber, "\"maxAge\":" + maxAgeHours),
+                "swapped");
+    }
+
+    /** {@code POST /device-swap/v1/retrieve-date}: when the device last changed. */
+    public DeviceSwapDate deviceSwapRetrieveDate(AccessToken token, String phoneNumber)
+            throws IOException, InterruptedException {
+        Map<String, String> answer = camaraCall(token, "/device-swap/v1/retrieve-date", phoneNumber, null);
+        String latest = answer.get("latestDeviceChange");
+        String monitored = answer.get("monitoredPeriod");
+        try {
+            return new DeviceSwapDate(latest == null ? null : OffsetDateTime.parse(latest).toInstant(),
+                    monitored == null ? null : Integer.valueOf(monitored));
+        } catch (DateTimeParseException | NumberFormatException e) {
+            throw new NvApiException(200, "invalid_response", "latestDeviceChange or monitoredPeriod malformed");
+        }
+    }
+
+    // -------------------------------------------------------------- Call Forwarding Signal 0.5.0
+
+    /**
+     * {@code POST /call-forwarding-signal/v0.5/check-unconditional-forwarding}: true when every
+     * call to the number is forwarded elsewhere, so a voice or SMS code would not reach the
+     * customer's phone.
+     */
+    public boolean unconditionalForwardingActive(AccessToken token, String phoneNumber)
+            throws IOException, InterruptedException {
+        return bool(camaraCall(token, "/call-forwarding-signal/v0.5/check-unconditional-forwarding", phoneNumber,
+                null), "active");
+    }
+
+    /**
+     * {@code POST /call-forwarding-signal/v0.5/retrieve-forwardings}: the active services
+     * ({@code unconditional}, {@code conditional_busy}, {@code conditional_not_reachable},
+     * {@code conditional_no_answer}) or {@code ["inactive"]}.
+     */
+    public List<String> callForwardings(AccessToken token, String phoneNumber)
+            throws IOException, InterruptedException {
+        HttpResponse<String> r = camaraPost(token, "/call-forwarding-signal/v0.5/retrieve-forwardings", phoneNumber,
+                null);
+        if (r.statusCode() != 200) {
+            throw NvApiException.of(r.statusCode(), json(r));
+        }
+        List<String> out = stringArray(r.body());
+        if (out == null || out.isEmpty()) {
+            throw new NvApiException(200, "invalid_response", "not a list of forwarding services");
+        }
+        return out;
+    }
+
+    // -------------------------------------------------------------- Number Recycling 0.3.0, KYC Tenure 0.3.0
+
+    /**
+     * {@code POST /number-recycling/v0.3/check}: true when the number passed to another contract
+     * holder after {@code specifiedDate} (e.g. the day the bank last verified the customer's
+     * number). A date outside the provider's window is {@code OUT_OF_RANGE}.
+     */
+    public boolean numberRecycled(AccessToken token, String phoneNumber, LocalDate specifiedDate)
+            throws IOException, InterruptedException {
+        Objects.requireNonNull(specifiedDate, "specifiedDate");
+        return bool(camaraCall(token, "/number-recycling/v0.3/check", phoneNumber,
+                "\"specifiedDate\":\"" + specifiedDate + "\""), "phoneNumberRecycled");
+    }
+
+    /**
+     * {@code POST /kyc-tenure/v0.3/check-tenure}: whether the number has been continuously
+     * subscribed since {@code tenureDate}.
+     */
+    public Tenure kycTenure(AccessToken token, String phoneNumber, LocalDate tenureDate)
+            throws IOException, InterruptedException {
+        Objects.requireNonNull(tenureDate, "tenureDate");
+        Map<String, String> answer = camaraCall(token, "/kyc-tenure/v0.3/check-tenure", phoneNumber,
+                "\"tenureDate\":\"" + tenureDate + "\"");
+        return new Tenure(bool(answer, "tenureDateCheck"), answer.get("contractType"));
+    }
+
+    // -------------------------------------------------------------- the login-time bundle
+
+    /**
+     * SIM Swap {@code /check}, Device Swap {@code /check} and the unconditional-forwarding
+     * check for one number the bank already trusts (for example the one Number Verification
+     * just confirmed), each with its own 2-legged {@link #clientCredentials} token (a token
+     * serves one call). A check the provider cannot answer is null, never FALSE.
+     *
+     * @param simSwapHours    SIM Swap window; 24 to 72 is the usual gate for login and payments
+     * @param deviceSwapHours Device Swap window, same range
+     */
+    public RiskSignals riskSignals(String phoneNumber, int simSwapHours, int deviceSwapHours)
+            throws InterruptedException {
+        Boolean sim = signal(() -> simSwapCheck(clientCredentials(SCOPE_SIM_SWAP_CHECK), phoneNumber, simSwapHours));
+        Boolean device = signal(() -> deviceSwapCheck(clientCredentials(SCOPE_DEVICE_SWAP_CHECK), phoneNumber,
+                deviceSwapHours));
+        Boolean forwarding = signal(() -> unconditionalForwardingActive(
+                clientCredentials(SCOPE_UNCONDITIONAL_FORWARDING_CHECK), phoneNumber));
+        return new RiskSignals(sim, device, forwarding);
+    }
+
+    private interface Check {
+        boolean run() throws IOException, InterruptedException;
+    }
+
+    private static Boolean signal(Check check) throws InterruptedException {
+        try {
+            return check.run();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static boolean bool(Map<String, String> answer, String field) {
+        String v = answer.get(field);
+        if (!"true".equals(v) && !"false".equals(v)) {
+            throw new NvApiException(200, "invalid_response", "no " + field + " boolean");
+        }
+        return "true".equals(v);
+    }
+
+    /** A JSON array of plain strings; null when the text is anything else. */
+    static List<String> stringArray(String json) {
+        if (json == null) {
+            return null;
+        }
+        String t = json.strip();
+        if (t.length() < 2 || t.charAt(0) != '[' || t.charAt(t.length() - 1) != ']') {
+            return null;
+        }
+        String inner = t.substring(1, t.length() - 1).strip();
+        List<String> out = new java.util.ArrayList<>();
+        if (inner.isEmpty()) {
+            return out;
+        }
+        java.util.regex.Pattern item = java.util.regex.Pattern.compile("\\s*\"([a-z_]+)\"\\s*");
+        for (String part : inner.split(",", -1)) {
+            java.util.regex.Matcher m = item.matcher(part);
+            if (!m.matches()) {
+                return null;
+            }
+            out.add(m.group(1));
+        }
+        return List.copyOf(out);
+    }
+
+    private Map<String, String> camaraCall(AccessToken token, String path, String phoneNumber, String extra)
+            throws IOException, InterruptedException {
+        HttpResponse<String> r = camaraPost(token, path, phoneNumber, extra);
+        Map<String, String> answer = json(r);
+        if (r.statusCode() != 200) {
+            throw NvApiException.of(r.statusCode(), answer);
+        }
+        return answer;
+    }
+
+    private HttpResponse<String> camaraPost(AccessToken token, String path, String phoneNumber, String extra)
+            throws IOException, InterruptedException {
+        String url = config.apiRoot() + path;
         StringBuilder body = new StringBuilder("{");
         if (phoneNumber != null) {
             body.append("\"phoneNumber\":\"").append(FlatJson.escape(phoneNumber)).append('"');
@@ -366,14 +589,9 @@ public final class NumberVerificationBackend {
         if (extra != null) {
             body.append(body.length() > 1 ? "," : "").append(extra);
         }
-        HttpResponse<String> r = send(authorized(HttpRequest.newBuilder(URI.create(url)), token, "POST", url)
+        return send(authorized(HttpRequest.newBuilder(URI.create(url)), token, "POST", url)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.append('}').toString())));
-        Map<String, String> answer = json(r);
-        if (r.statusCode() != 200) {
-            throw NvApiException.of(r.statusCode(), answer);
-        }
-        return answer;
     }
 
     /** CAMARA {@code hashedPhoneNumber}: lower-case hex SHA-256 of the E.164 string ({@code +} included). */

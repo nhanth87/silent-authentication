@@ -108,6 +108,62 @@ class OtpSmsResourceTest {
         resource.securityConfig = securityConfig;
     }
 
+    // ---- send-code: the SIM-change gate (sas.otp.sim-change-block-hours) ----
+
+    private void simChange(et.restlink.sas.simswap.SimChangeEvidence answer, int hours, String onUnknown)
+            throws Exception {
+        setField(otpConfig, "simChangeBlockHours", hours);
+        setField(otpConfig, "simChangeOnUnknown", onUnknown);
+        resource.simChange = new et.restlink.sas.simswap.SimSwapQueryPort() {
+            @Override
+            public java.util.Optional<java.time.Instant> lastSimChange(String msisdn) {
+                throw new AssertionError("the gate asks for the full answer");
+            }
+
+            @Override
+            public et.restlink.sas.simswap.SimChangeEvidence simChange(String msisdn) {
+                return answer;
+            }
+        };
+    }
+
+    private static java.time.Instant hoursAgo(long h) {
+        return java.time.Instant.now().minus(java.time.Duration.ofHours(h));
+    }
+
+    @Test
+    void sendCode_freshSimSwap_isNotTexted() throws Exception {
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.boundSince(hoursAgo(5)), 72, "allow");
+        Response r = resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-1", "Bearer lab");
+        assertEquals(403, r.getStatus());
+        assertTrue(mapper.writeValueAsString(r.getEntity()).contains("ONE_TIME_PASSWORD_SMS.PHONE_NUMBER_BLOCKED"));
+        assertTrue(delivery.sent.isEmpty(), "no SMS left the SAS");
+    }
+
+    @Test
+    void sendCode_oldSimOrAQuietHistory_isTexted() throws Exception {
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.boundSince(hoursAgo(100)), 72, "block");
+        assertEquals(200, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-2", "Bearer lab").getStatus());
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.noChangeSince(hoursAgo(80)), 72, "block");
+        assertEquals(200, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-3", "Bearer lab").getStatus());
+    }
+
+    @Test
+    void sendCode_unknownSimState_followsTheOnUnknownSetting() throws Exception {
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.noEvidence(), 72, "allow");
+        assertEquals(200, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-4", "Bearer lab").getStatus());
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.noChangeSince(hoursAgo(3)), 72, "block");
+        assertEquals(403, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-5", "Bearer lab").getStatus());
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.noEvidence(), 72, "block");
+        assertEquals(403, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-6", "Bearer lab").getStatus());
+    }
+
+    @Test
+    void sendCode_gateOff_ignoresTheSimState() throws Exception {
+        simChange(et.restlink.sas.simswap.SimChangeEvidence.boundSince(hoursAgo(1)), 0, "block");
+        assertEquals(200, resource.sendCode(new SendCodeRequest(MSISDN_A, TEMPLATE), "g-7", "Bearer lab").getStatus());
+    }
+
     // ---- send-code: happy path ----
 
     @Test

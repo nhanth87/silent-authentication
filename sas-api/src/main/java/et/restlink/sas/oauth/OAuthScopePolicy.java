@@ -8,6 +8,10 @@
 package et.restlink.sas.oauth;
 
 import et.restlink.sas.security.TokenValidator;
+import et.restlink.sas.signals.CallForwardingSignalResource;
+import et.restlink.sas.signals.DeviceSwapResource;
+import et.restlink.sas.signals.KycTenureResource;
+import et.restlink.sas.signals.NumberRecyclingResource;
 
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -25,7 +29,13 @@ public final class OAuthScopePolicy {
             TokenValidator.SCOPE_NUMBER_VERIFICATION_DEVICE_PHONE_NUMBER_READ,
             TokenValidator.SCOPE_SIM_SWAP_CHECK,
             TokenValidator.SCOPE_SIM_SWAP_RETRIEVE_DATE,
-            TokenValidator.SCOPE_ONE_TIME_PASSWORD_SMS_SEND_VALIDATE);
+            TokenValidator.SCOPE_ONE_TIME_PASSWORD_SMS_SEND_VALIDATE,
+            DeviceSwapResource.SCOPE_CHECK,
+            DeviceSwapResource.SCOPE_RETRIEVE_DATE,
+            CallForwardingSignalResource.SCOPE_UNCONDITIONAL_CHECK,
+            CallForwardingSignalResource.SCOPE_FORWARDINGS_RETRIEVE,
+            NumberRecyclingResource.SCOPE_CHECK,
+            KycTenureResource.SCOPE_CHECK_TENURE);
 
     private OAuthScopePolicy() {
     }

@@ -155,9 +155,12 @@ public final class ExposureAdapters {
         if (simChange != null && simChange.ok()) {
             simSource = simChange.value().evidenceSource();
             // No instant — a number without a SIM, or an unusable answer — proves nothing
-            // about an unswapped SIM.
-            Instant at = latestSimChange(simChange);
-            notSwapped = at != null && !at.isAfter(now.minus(SWAP_COOLDOWN));
+            // about an unswapped SIM. A SIM bound before the cooldown, or a history that has
+            // watched the number for the whole cooldown without a change, does.
+            SimChangeEvidence sim = simChangeEvidence(simChange);
+            notSwapped = (sim.state() == SimChangeEvidence.State.SIM_BOUND
+                    || sim.state() == SimChangeEvidence.State.MONITORED)
+                    && !sim.at().isAfter(now.minus(SWAP_COOLDOWN));
         }
         LocationEvidence metadata = where == null ? null : new LocationEvidence(
                 where.locationInfo() == null ? null : where.locationInfo().ageOfLocationInfo(),
@@ -211,8 +214,21 @@ public final class ExposureAdapters {
             return info.latestSimChange() == null ? SimChangeEvidence.neverAssociated()
                     : SimChangeEvidence.noEvidence();
         }
+        if (info.latestSimChange() == null && info.monitoredSince() != null) {
+            Instant since = instant(info.monitoredSince());
+            return since == null ? SimChangeEvidence.noEvidence() : SimChangeEvidence.noChangeSince(since);
+        }
         Instant at = latestSimChange(outcome);
         return at == null ? SimChangeEvidence.noEvidence() : SimChangeEvidence.boundSince(at);
+    }
+
+    /** An RFC 3339 instant from an exposure answer, or {@code null} when it is not one. */
+    public static Instant instant(String value) {
+        try {
+            return value == null ? null : Instant.parse(value);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     // ---- helpers -------------------------------------------------------------
