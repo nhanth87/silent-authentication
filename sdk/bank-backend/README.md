@@ -35,6 +35,7 @@ boolean verified = nv.verify(done.token(), claimedNumber);   // or verifyHashed(
 | `verifyWithOperatorToken(operatorToken, phoneNumber)` | SIM-based in one call, for the device SDKs' `SilentLogin`: `jwtBearer("operatortoken:" + token, SCOPE_VERIFY)` then `verify`. Returns `TRUE` / `FALSE` (the verdict; a usable token for another number is `FALSE`), or **`null`** when the token grant was refused with a 4xx OAuth error such as `invalid_grant` (expired, spent, unknown token): tell the device "unusable" so it falls back to network-based. A 5xx, a refused `/verify` and a transport error are thrown, never `null` |
 | `verify` / `verifyHashed` | `POST /number-verification/v2/verify` with `phoneNumber`, or `hashedPhoneNumber` = SHA-256 hex of the E.164 number |
 | `devicePhoneNumber` | `GET /number-verification/v2/device-phone-number` |
+| `withNumberVerification(NvApiVersion.V1)` | the same three calls on `/number-verification/v1` (NV 1.0.0, ICM r0.2.1) for an operator that exposes only that release; v2 stays the default |
 | `simSwapCheck(token[, phoneNumber], maxAgeHours)` | `POST /sim-swap/v2/check {maxAge}` (1 to 2400 h) → `swapped`; `phoneNumber` only with a 2-legged token |
 | `simSwapRetrieveDate(token, phoneNumber)` | `POST /sim-swap/v2/retrieve-date` → `SimSwapDate(latestSimChange, monitoredPeriod)` |
 | `deviceSwapCheck(token[, phoneNumber], maxAgeHours)` | `POST /device-swap/v1/check {maxAge}` → `swapped`: the handset behind the number changed (IMEI; a new software version is not a change) |

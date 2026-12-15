@@ -848,6 +848,82 @@ class VerifyResourceTest {
         }
     }
 
+    // ---- CAMARA NV v1.0.0 (ICM r0.2.1): same decisions, v1 error dialect ----
+
+    private void assertV1Error(Response r, int status, String code, String message) {
+        assertError(r, status, code);
+        assertEquals(message, toJsonNode(r.getEntity()).get("message").asText());
+    }
+
+    @Test
+    void v1_verify_sameDecisionAsV2() throws Exception {
+        enableValidation();
+        stub.result = resolved(MSISDN_A);
+        Response match = resource.verifyV1(new VerifyRequestDto(MSISDN_A, null), "corr",
+                "Bearer " + makeJwt("test-secret", "v1a", "number-verification:verify",
+                        "mobile", "\"phone_number\":\"" + MSISDN_A + "\""),
+                null, null, null, null, null, null, null);
+        assertEquals(200, match.getStatus());
+        assertTrue(toJsonNode(match.getEntity()).get("devicePhoneNumberVerified").asBoolean());
+        assertEquals("corr", match.getHeaderString("x-correlator"));
+
+        Response other = resource.verifyV1(new VerifyRequestDto(MSISDN_B, null), "corr",
+                "Bearer " + makeJwt("test-secret", "v1b", "number-verification:verify",
+                        "mobile", "\"phone_number\":\"" + MSISDN_A + "\""),
+                null, null, null, null, null, null, null);
+        assertFalse(toJsonNode(other.getEntity()).get("devicePhoneNumberVerified").asBoolean());
+    }
+
+    @Test
+    void v1_errorDialect_ofTheR13TestPlan() {
+        enableValidation();
+        stub.result = resolved(MSISDN_A);
+        // verify202 / share202: any 401 carries the generic text
+        assertV1Error(resource.verifyV1(new VerifyRequestDto(MSISDN_A, null), "corr",
+                        "Bearer " + makeJwt("wrong-secret", "v1c", null, "mobile", null),
+                        null, null, null, null, null, null, null),
+                401, "UNAUTHENTICATED", VerifyResource.V1_MSG_UNAUTHENTICATED);
+        // verify201: scope missing
+        assertV1Error(resource.verifyV1(new VerifyRequestDto(MSISDN_A, null), "corr",
+                        "Bearer " + makeJwt("test-secret", "v1d", "number-verification:device-phone-number:read",
+                                "mobile", "\"phone_number\":\"" + MSISDN_A + "\""),
+                        null, null, null, null, null, null, null),
+                403, "PERMISSION_DENIED", VerifyResource.V1_MSG_PERMISSION_DENIED);
+        // verify204: a token bound to no phone number is INVALID_TOKEN_CONTEXT in v1
+        assertV1Error(resource.verifyV1(new VerifyRequestDto(MSISDN_A, null), "corr",
+                        "Bearer " + makeJwt("test-secret", "v1e", "number-verification:verify", "mobile", null),
+                        null, null, null, null, null, null, null),
+                403, "INVALID_TOKEN_CONTEXT", VerifyResource.V1_MSG_INVALID_TOKEN_CONTEXT);
+        // verify205: not authenticated by the mobile network
+        assertV1Error(resource.verifyV1(new VerifyRequestDto(MSISDN_A, null), "corr",
+                        "Bearer " + makeJwt("test-secret", "v1f", "number-verification:verify", null,
+                                "\"phone_number\":\"" + MSISDN_A + "\""),
+                        null, null, null, null, null, null, null),
+                403, "NUMBER_VERIFICATION.USER_NOT_AUTHENTICATED_BY_MOBILE_NETWORK", VerifyResource.V1_MSG_NOT_MOBILE);
+        // 400s are unchanged (verify200 / verify203)
+        assertError(resource.verifyV1(new VerifyRequestDto(null, null), "corr",
+                        "Bearer " + makeJwt("test-secret", "v1g", "number-verification:verify",
+                                "mobile", "\"phone_number\":\"" + MSISDN_A + "\""),
+                        null, null, null, null, null, null, null),
+                400, "INVALID_ARGUMENT");
+    }
+
+    @Test
+    void v1_share_tokenNumber_andInvalidTokenContext() {
+        SbbLikeEngine engine = validatedEngineWithTupleOfB();
+        Response ok = resource.devicePhoneNumberV1("corr", "Bearer " + tokenOfA("v1h", SCOPE_SHARE),
+                null, TUPLE_B_IP, TUPLE_B_PORT, null);
+        assertEquals(200, ok.getStatus());
+        assertEquals(MSISDN_A, toJsonNode(ok.getEntity()).get("devicePhoneNumber").asText());
+
+        engine.lastEvent = null;
+        Response unbound = resource.devicePhoneNumberV1("corr",
+                "Bearer " + makeJwt("test-secret", "v1i", SCOPE_SHARE, "mno", null),
+                null, TUPLE_B_IP, TUPLE_B_PORT, null);
+        assertV1Error(unbound, 403, "INVALID_TOKEN_CONTEXT", VerifyResource.V1_MSG_INVALID_TOKEN_CONTEXT);
+        assertNull(engine.lastEvent, "no subscriber, no network work");
+    }
+
     private void assertError(Response r, int status, String code) {
         assertEquals(status, r.getStatus());
         JsonNode n = toJsonNode(r.getEntity());

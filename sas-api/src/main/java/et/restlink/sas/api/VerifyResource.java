@@ -228,6 +228,87 @@ public class VerifyResource {
                 srcPortHeader, accessTechHeader);
     }
 
+    // ---- CAMARA NV v1.0.0 (ICM r0.2.1) — same handlers, v1 error dialect ----
+
+    /**
+     * CAMARA NV v1.0.0 phoneNumberVerify ({@code /number-verification/v1}, Commonalities
+     * 0.4.0, ICM r0.2.1). The verification is the v2 one — same token checks, same FSM;
+     * only the error answers follow the v1 definition ({@link #v1(Response)}).
+     */
+    @POST
+    @Path("/number-verification/v1/verify")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response verifyV1(VerifyRequestDto body,
+                             @HeaderParam("x-correlator") String xCorrelator,
+                             @HeaderParam("Authorization") String authorization,
+                             @HeaderParam("X-Sas-Amr") String amr,
+                             @HeaderParam("X-Sas-Src-Ip") String srcIpHeader,
+                             @HeaderParam("X-Sas-Src-Port") String srcPortHeader,
+                             @HeaderParam("X-Sas-Access-Tech") String accessTechHeader,
+                             @HeaderParam("X-Sas-Operator-Token") String operatorTokenHeader,
+                             @HeaderParam("X-Sas-Risk-Class") String riskClassHeader,
+                             @HeaderParam("X-Sas-Assurance-Detail") String assuranceDetailHeader) {
+        return v1(doVerify(body, xCorrelator, authorization, amr, srcIpHeader,
+                srcPortHeader, accessTechHeader, operatorTokenHeader,
+                riskClassHeader, assuranceDetailHeader));
+    }
+
+    /** CAMARA NV v1.0.0 phoneNumberShare. */
+    @GET
+    @Path("/number-verification/v1/device-phone-number")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response devicePhoneNumberV1(@HeaderParam("x-correlator") String xCorrelator,
+                                        @HeaderParam("Authorization") String authorization,
+                                        @HeaderParam("X-Sas-Amr") String amr,
+                                        @HeaderParam("X-Sas-Src-Ip") String srcIpHeader,
+                                        @HeaderParam("X-Sas-Src-Port") String srcPortHeader,
+                                        @HeaderParam("X-Sas-Access-Tech") String accessTechHeader) {
+        return v1(doShare(xCorrelator, authorization, amr, srcIpHeader,
+                srcPortHeader, accessTechHeader));
+    }
+
+    /** v1.0.0 {@code GENERIC_401_UNAUTHENTICATED} message, as the r1.3 test plan asserts it. */
+    static final String V1_MSG_UNAUTHENTICATED =
+            "Request not authenticated due to missing, invalid, or expired credentials.";
+    /** v1.0.0 {@code GENERIC_403_PERMISSION_DENIED} message, as the r1.3 test plan asserts it. */
+    static final String V1_MSG_PERMISSION_DENIED =
+            "Client does not have sufficient permissions to perform this action.";
+    /** v1.0.0 {@code GENERIC_403_INVALID_TOKEN_CONTEXT}; v2 folds this case into the amr 403. */
+    static final String V1_CODE_INVALID_TOKEN_CONTEXT = "INVALID_TOKEN_CONTEXT";
+    static final String V1_MSG_INVALID_TOKEN_CONTEXT =
+            "Phone number cannot be deducted from access token context.";
+    /**
+     * The message the r1.3 test plan (scenarios verify205 / share205) asserts for the amr
+     * 403, verbatim — its spelling included: a certification run compares the string.
+     */
+    static final String V1_MSG_NOT_MOBILE =
+            "The subscription must be identified via the mobile network to use this servicet.";
+
+    /**
+     * Maps a v2 answer to the v1.0.0 error dialect. The decision is never changed — only
+     * the {@code code}/{@code message} of a 401 or 403: every 401 carries the generic
+     * UNAUTHENTICATED text, a 403 for a token bound to no phone number becomes
+     * {@code INVALID_TOKEN_CONTEXT}, and the other 403s take the v1 messages.
+     */
+    static Response v1(Response r) {
+        if (!(r.getEntity() instanceof CamaraError e)) {
+            return r;
+        }
+        CamaraError mapped = switch (e.status()) {
+            case 401 -> new CamaraError(401, CODE_UNAUTHENTICATED, V1_MSG_UNAUTHENTICATED);
+            case 403 -> switch (e.code()) {
+                case CODE_PERMISSION_DENIED -> new CamaraError(403, e.code(), V1_MSG_PERMISSION_DENIED);
+                case CODE_NOT_MOBILE -> MSG_NO_BOUND_NUMBER.equals(e.message())
+                        ? new CamaraError(403, V1_CODE_INVALID_TOKEN_CONTEXT, V1_MSG_INVALID_TOKEN_CONTEXT)
+                        : new CamaraError(403, e.code(), V1_MSG_NOT_MOBILE);
+                default -> e;
+            };
+            default -> e;
+        };
+        return mapped == e ? r : Response.fromResponse(r).entity(mapped).build();
+    }
+
     // ---- deprecated lab aliases (same handlers, legacy paths) ----
 
     /**

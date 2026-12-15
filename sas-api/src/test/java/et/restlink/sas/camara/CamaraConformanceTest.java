@@ -83,6 +83,11 @@ class CamaraConformanceTest {
         assertFalse(CamaraCorrelatorRequestFilter.isValid("bad value"));
         assertFalse(CamaraCorrelatorRequestFilter.isValid("bad,value"));
         assertFalse(CamaraCorrelatorRequestFilter.isValid("a".repeat(257)));
+        // NV v1.0.0 declares a plain string: printable, up to 256
+        assertTrue(CamaraCorrelatorRequestFilter.isValid("/number-verification/v1/verify", "bad value,ok"));
+        assertTrue(CamaraCorrelatorRequestFilter.isValid("/camara/number-verification/v1/verify", "a b"));
+        assertFalse(CamaraCorrelatorRequestFilter.isValid("/number-verification/v1/verify", "a".repeat(257)));
+        assertFalse(CamaraCorrelatorRequestFilter.isValid("/number-verification/v2/verify", "bad value"));
     }
 
     @Test
@@ -183,6 +188,13 @@ class CamaraConformanceTest {
                         String.class, String.class, String.class)));
         assertEquals("/device-phone-number", pathOf(CamaraNumberVerificationResource.class
                 .getMethod("devicePhoneNumber", String.class, String.class, String.class,
+                        String.class, String.class, String.class)));
+
+        assertEquals("/camara/number-verification/v1",
+                pathOf(CamaraNumberVerificationV1Resource.class));
+        assertEquals("/verify", pathOf(CamaraNumberVerificationV1Resource.class
+                .getMethod("verify", VerifyRequestDto.class, String.class, String.class,
+                        String.class, String.class, String.class, String.class,
                         String.class, String.class, String.class)));
 
         assertEquals("/camara/sim-swap/v2", pathOf(CamaraSimSwapResource.class));

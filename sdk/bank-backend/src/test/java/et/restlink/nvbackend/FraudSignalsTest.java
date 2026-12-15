@@ -81,6 +81,22 @@ class FraudSignalsTest {
     }
 
     @Test
+    void numberVerificationV1CallsTheV1Paths() throws Exception {
+        answer("/number-verification/v2/verify", 200, "{\"devicePhoneNumberVerified\":false}");
+        answer("/number-verification/v1/verify", 200, "{\"devicePhoneNumberVerified\":true}");
+        answer("/number-verification/v1/device-phone-number", 200, "{\"devicePhoneNumber\":\"+251911111111\"}");
+        NumberVerificationBackend v1 = nv.withNumberVerification(NumberVerificationBackend.NvApiVersion.V1);
+        assertEquals(NumberVerificationBackend.NvApiVersion.V2, nv.numberVerificationVersion());
+        assertFalse(nv.verify(token, "+251911111111"));
+        assertTrue(v1.verify(token, "+251911111111"));
+        assertEquals("+251911111111", v1.devicePhoneNumber(token));
+        answer("/number-verification/v1/device-phone-number", 403,
+                "{\"status\":403,\"code\":\"INVALID_TOKEN_CONTEXT\",\"message\":\"x\"}");
+        assertEquals("INVALID_TOKEN_CONTEXT",
+                assertThrows(NvApiException.class, () -> v1.devicePhoneNumber(token)).code());
+    }
+
+    @Test
     void deviceSwapCheckSendsTheWindowAndReadsOnlyAnExplicitBoolean() throws Exception {
         answer("/device-swap/v1/check", 200, "{\"swapped\":true}");
         assertTrue(nv.deviceSwapCheck(token, "+251911111111", 72));

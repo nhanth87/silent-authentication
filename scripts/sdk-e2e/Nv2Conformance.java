@@ -153,6 +153,35 @@ public class Nv2Conformance {
                 "{\"phoneNumber\":\"" + MSISDN + "\"}", "bad correlator with spaces");
         check("invalid x-correlator → 400", r.statusCode() == 400, r.body());
 
+        // ---- NV v1.0.0 (ICM r0.2.1) on /number-verification/v1: same decisions, v1 error dialect
+        heading("2.1b NV v1.0.0: /number-verification/v1");
+        r = nvCall("POST", "/number-verification/v1/verify", authCode(nv, MSISDN, true),
+                "{\"phoneNumber\":\"" + MSISDN + "\"}", "v1 corr with spaces, allowed in v1");
+        check("v1 verify correct number → true, free-form x-correlator accepted",
+                r.statusCode() == 200 && r.body().contains("\"devicePhoneNumberVerified\":true"), r.body());
+        r = nvCall("POST", "/number-verification/v1/verify", authCode(nv, MSISDN, true),
+                "{\"hashedPhoneNumber\":\"" + NumberVerificationBackend.hashPhoneNumber(OTHER) + "\"}", null);
+        check("v1 verify hashed wrong number → false", r.statusCode() == 200 && r.body().contains("false"), r.body());
+        r = nvCall("POST", "/number-verification/v1/verify", authCode(nv, MSISDN, true), "{}", null);
+        check("v1 verify without a number → 400 INVALID_ARGUMENT", r.statusCode() == 400 && camaraError(r.body(), 400), r.body());
+        r = nvCall("POST", "/number-verification/v1/verify", authCode(nv, MSISDN, true, NumberVerificationBackend.SCOPE_DEVICE_PHONE_NUMBER),
+                "{\"phoneNumber\":\"" + MSISDN + "\"}", null);
+        check("v1 verify without the scope → 403 PERMISSION_DENIED + v1 message", r.statusCode() == 403
+                && r.body().contains("PERMISSION_DENIED")
+                && r.body().contains("Client does not have sufficient permissions to perform this action."), r.body());
+        r = nvCall("POST", "/number-verification/v1/verify", nv.ciba("tel:" + MSISDN, NumberVerificationBackend.SCOPE_VERIFY),
+                "{\"phoneNumber\":\"" + MSISDN + "\"}", null);
+        check("v1 verify asserted tel: token → 403 USER_NOT_AUTHENTICATED_BY_MOBILE_NETWORK", r.statusCode() == 403
+                && r.body().contains("NUMBER_VERIFICATION.USER_NOT_AUTHENTICATED_BY_MOBILE_NETWORK"), r.body());
+        r = nvCall("GET", "/number-verification/v1/device-phone-number", authCode(nv, MSISDN, true, NumberVerificationBackend.SCOPE_DEVICE_PHONE_NUMBER), null, null);
+        check("v1 device-phone-number → the token's number", r.statusCode() == 200 && r.body().contains(MSISDN), r.body());
+        r = nvCall("GET", "/number-verification/v1/device-phone-number",
+                new AccessToken("not-a-token", false, 0, null, null), null, null);
+        check("v1 with an invalid token → 401 UNAUTHENTICATED + generic message", r.statusCode() == 401
+                && r.body().contains("Request not authenticated due to missing, invalid, or expired credentials."), r.body());
+        NumberVerificationBackend nvV1 = nv.withNumberVerification(NumberVerificationBackend.NvApiVersion.V1);
+        check("bank SDK withNumberVerification(V1) → true", nvV1.verify(authCode(nv, MSISDN, true), MSISDN), "");
+
         AccessToken dpn = authCode(nv, MSISDN, true, NumberVerificationBackend.SCOPE_DEVICE_PHONE_NUMBER);
         r = nvCall("GET", "/number-verification/v2/device-phone-number", dpn, null, null);
         check("device-phone-number → the token's number", r.statusCode() == 200

@@ -17,6 +17,12 @@ flow — not a 3GPP spec, but the GSM-adjacent API the bank backend consumes.
 | POST | `/number-verification/v2/verify` (alias `/camara/number-verification/v2/verify`; legacy `/verify`) | `{ "phoneNumber": "+251..." }` **or** `{ "hashedPhoneNumber": "<sha256-hex64>" }` (exactly one) | `{ "devicePhoneNumberVerified": true|false }` |
 | GET | `/number-verification/v2/device-phone-number` (alias `/camara/number-verification/v2/device-phone-number`; legacy `/retrieve-phone-number`) | (token scope only) | `{ "devicePhoneNumber": "+251..." }` |
 
+**v1.0.0 (ICM r0.2.1)** is served too, on `/number-verification/v1/verify` and
+`/number-verification/v1/device-phone-number` (alias under `/camara`). Same decisions; the
+v1 dialect differs in `x-correlator` (free printable string), `403 INVALID_TOKEN_CONTEXT`
+for a token bound to no number, and the 401/403 messages of the r1.3 test plan.
+Snapshot: `docs/research/camara/r1.3/`.
+
 - `phoneNumber` — E.164, `+`. `hashedPhoneNumber` — SHA-256 hex (64 chars), prefixed `+` in E.164.
 - `x-correlator` — optional request header; when present it must match
   `^[a-zA-Z0-9-_:;./<>{}]{0,256}$` and is echoed on CAMARA responses.

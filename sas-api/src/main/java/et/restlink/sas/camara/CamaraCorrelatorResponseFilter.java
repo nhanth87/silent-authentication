@@ -27,7 +27,8 @@ public class CamaraCorrelatorResponseFilter implements ContainerResponseFilter {
             return;
         }
         String value = requestContext.getHeaderString(CamaraHeaders.CORRELATOR);
-        if (value == null || value.isBlank() || !CamaraCorrelatorRequestFilter.isValid(value)) {
+        if (value == null || value.isBlank() || !CamaraCorrelatorRequestFilter.isValid(
+                requestContext.getUriInfo().getPath(), value)) {
             responseContext.getHeaders().remove(CamaraHeaders.CORRELATOR);
             return;
         }

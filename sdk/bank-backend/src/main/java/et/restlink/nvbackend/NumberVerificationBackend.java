@@ -38,6 +38,7 @@ import java.util.UUID;
  *                             authorization_code + code_verifier + private_key_jwt [+ DPoP]
  *  4  verify(token, number) → POST /number-verification/v2/verify   {devicePhoneNumberVerified}
  *     devicePhoneNumber(t)  → GET  /number-verification/v2/device-phone-number
+ *     (withNumberVerification(NvApiVersion.V1) → the same calls on /number-verification/v1)
  *     simSwapCheck(t, h)    → POST /sim-swap/v2/check {maxAge}              {swapped}
  *     simSwapRetrieveDate(t)→ POST /sim-swap/v2/retrieve-date               {latestSimChange}
  *  5  fraud signals, usually with a 2-legged clientCredentials token and the number:
@@ -156,15 +157,56 @@ public final class NumberVerificationBackend {
         }
     }
 
+    /**
+     * Which Number Verification release {@link #verify}, {@link #verifyHashed} and
+     * {@link #devicePhoneNumber} call. V2 (2.1.x, ICM r3.3) is the default; V1 (1.0.0,
+     * ICM r0.2.1) is for an operator that exposes only that release. The request and the
+     * answer bodies are the same in both; v1 reports a token bound to no number as
+     * {@code 403 INVALID_TOKEN_CONTEXT}.
+     */
+    public enum NvApiVersion {
+        V1("/number-verification/v1"),
+        V2("/number-verification/v2");
+
+        private final String basePath;
+
+        NvApiVersion(String basePath) {
+            this.basePath = basePath;
+        }
+
+        public String basePath() {
+            return basePath;
+        }
+    }
+
     private final Config config;
     private final PendingAuthorizations pending;
     private final HttpClient http;
+    private final NvApiVersion nvVersion;
 
     public NumberVerificationBackend(Config config, PendingAuthorizations pending, HttpClient http) {
+        this(config, pending, http, NvApiVersion.V2);
+    }
+
+    private NumberVerificationBackend(Config config, PendingAuthorizations pending, HttpClient http,
+                                      NvApiVersion nvVersion) {
         this.config = Objects.requireNonNull(config);
         this.pending = Objects.requireNonNull(pending);
         this.http = http != null ? http : HttpClient.newBuilder().connectTimeout(config.timeout())
                 .followRedirects(HttpClient.Redirect.NEVER).build();
+        this.nvVersion = Objects.requireNonNull(nvVersion, "nvVersion");
+    }
+
+    /**
+     * The same backend (configuration, pending authorizations, HTTP client) calling the
+     * given Number Verification release. Tokens and the OAuth flows are not version-bound.
+     */
+    public NumberVerificationBackend withNumberVerification(NvApiVersion version) {
+        return version == nvVersion ? this : new NumberVerificationBackend(config, pending, http, version);
+    }
+
+    public NvApiVersion numberVerificationVersion() {
+        return nvVersion;
     }
 
     public NumberVerificationBackend(Config config) {
@@ -339,7 +381,7 @@ public final class NumberVerificationBackend {
 
     /** {@code GET /device-phone-number}: the number the token was issued for. */
     public String devicePhoneNumber(AccessToken token) throws IOException, InterruptedException {
-        String url = config.apiRoot() + "/number-verification/v2/device-phone-number";
+        String url = config.apiRoot() + nvVersion.basePath() + "/device-phone-number";
         HttpResponse<String> r = send(authorized(HttpRequest.newBuilder(URI.create(url)), token, "GET", url).GET());
         Map<String, String> body = json(r);
         if (r.statusCode() != 200 || body.get("devicePhoneNumber") == null) {
@@ -600,7 +642,7 @@ public final class NumberVerificationBackend {
     }
 
     private boolean verifyBody(AccessToken token, String body) throws IOException, InterruptedException {
-        String url = config.apiRoot() + "/number-verification/v2/verify";
+        String url = config.apiRoot() + nvVersion.basePath() + "/verify";
         HttpResponse<String> r = send(authorized(HttpRequest.newBuilder(URI.create(url)), token, "POST", url)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body)));
