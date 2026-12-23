@@ -1,0 +1,78 @@
+@startuml 01-components
+title Overview - the app talks to the bank backend only; every call has its answer back to the app
+skinparam shadowing false
+autonumber
+
+box "Phone (UE)" #E8F0FE
+  participant "Bank app\n+ UE SDK" as SDK
+  participant "Phone OS\n(Credential Manager, SIM)" as OS
+end box
+box "Desktop" #F3F3F3
+  participant "Browser" as Web
+end box
+box "Bank" #EAF7EA
+  participant "Bank backend" as BB
+  participant "Session service" as Sess
+end box
+box "Operator" #FFF4E0
+  participant "sas-camara" as GW
+  participant "sas-ecs\n(entitlement server)" as ECS
+  participant "HLR / HSS" as HLR
+end box
+
+== A. SIM-based (Android): the OS talks to the ECS, never the app ==
+SDK -> BB : login request
+BB -> GW : OpenID4VP credential, then /token with the SD-JWT
+GW --> BB : credential_authorization_jwt / access token
+BB --> SDK : openid4vpRequest
+SDK -> OS : getCredential()
+OS -> ECS : EAP-AKA + AcquireTemporaryToken
+ECS --> OS : temp_token (inside a JWE)
+OS --> SDK : SD-JWT
+SDK -> BB : SD-JWT
+GW -> ECS : redeem temp_token
+ECS --> GW : MSISDN
+
+== B. Network-based: the one cellular hop, URL given by the bank ==
+SDK -> BB : login start
+BB --> SDK : authorizeUrl
+SDK -[#red]> GW : GET authorizeUrl over CELLULAR
+GW -> ECS : who owns this IP:port:ts?
+ECS -> HLR : MAP ATI
+HLR --> ECS : MSISDN
+ECS --> GW : subscriber facts
+GW -[#red]-> SDK : 302 redirect_uri?code&state
+SDK -> BB : code, state
+
+== C. QR from a desktop: only the bank sees the QR ==
+Web -> BB : qr/start
+BB --> Web : qrPayload + bindingCode
+Web --> SDK : user scans the QR
+SDK -> BB : claim (pairingId, bindingCode)
+BB --> SDK : who asked + confirm; then proof as A or B
+Web -> BB : qr/status (polling)
+BB --> Web : pending | {loginSuccess, session}
+
+== D. The bank decides and answers the app (all flows) ==
+BB -> GW : /token, /number-verification/verify
+GW --> BB : devicePhoneNumberVerified true | false
+alt verified = false
+  BB --> SDK : {loginSuccess: false, reason: NUMBER_NOT_VERIFIED, next: OTP}
+else verified = true
+  BB -> GW : sim-swap/check
+  GW --> BB : swapped true | false | unknown
+  alt swapped, or no answer
+    BB --> SDK : {loginSuccess: false, reason: SIM_SWAPPED | SIM_SWAP_UNKNOWN, next: OTP}
+  else not swapped
+    BB -> Sess : issue session
+    Sess --> BB : session
+    BB --> SDK : {loginSuccess: true, session}
+  end
+end
+
+legend bottom
+  Overview only: the full step-by-step flows are 01b (network), 01c (SIM) and 01d (QR).
+  MSISDN and IMSI never reach the phone. The bank backend alone decides loginSuccess.
+  Spec basis: CAMARA NV 2.1 and the Operator Token Acquisition guide.
+endlegend
+@enduml

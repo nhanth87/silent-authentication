@@ -1,0 +1,21 @@
+@startuml 04-device-sdk-state
+title Device SDK state machine (same on Android, iOS, Web)
+skinparam shadowing false
+
+[*] --> VALIDATE
+VALIDATE --> Refused : rule broken (backend bug)\nnothing sent
+VALIDATE --> CELLULAR
+CELLULAR --> AUTHORIZE_NETWORK : bearer granted
+CELLULAR --> TOKEN : no cellular
+AUTHORIZE_NETWORK --> RESULT : code (redirect caught, state checked)
+AUTHORIZE_NETWORK --> TOKEN : access_denied, token source present,\nno backend hint
+TOKEN --> AUTHORIZE_OPERATOR_TOKEN : token
+TOKEN --> CellularUnavailable : no source / no token\n(fallback: OTP)
+AUTHORIZE_OPERATOR_TOKEN --> RESULT : code
+AUTHORIZE_NETWORK --> AuthorizationError : error= in redirect
+AUTHORIZE_OPERATOR_TOKEN --> AuthorizationError : error= in redirect
+RESULT --> [*]
+Refused --> [*]
+CellularUnavailable --> [*]
+AuthorizationError --> [*]
+@enduml

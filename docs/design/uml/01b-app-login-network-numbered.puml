@@ -1,0 +1,51 @@
+@startuml 01b-app-login-network-numbered
+title Network-based login (NV 2.1 auth code, prompt=none). Solid = request, dashed = answer
+skinparam shadowing false
+autonumber
+
+box "Phone (UE)" #E8F0FE
+  participant "Bank app\n+ UE SDK" as SDK
+end box
+box "Bank" #EAF7EA
+  participant "Bank backend" as BB
+  participant "Session service" as Sess
+end box
+box "Operator" #FFF4E0
+  participant "sas-camara\n(API exposure + OAuth AS)" as GW
+  participant "sas-ecs\n(entitlement server)" as ECS
+  participant "HLR / HSS" as HLR
+end box
+
+SDK -> BB : POST /api/login/start {phone}
+BB --> SDK : {loginId, authorizeUrl}\n(PKCE + state kept at the bank)
+SDK -[#red]> GW : GET authorizeUrl over CELLULAR\n(not an API call: the operator must\nsee the cellular source address)
+GW -> ECS : whose IP:port:ts is this?
+ECS -> HLR : MAP ATI
+HLR --> ECS : MSISDN / state
+ECS --> GW : subscriber facts
+GW -[#red]-> SDK : 302 redirect_uri?code&state\n(SDK catches it, checks state)
+SDK -> BB : POST /api/login/complete\n{loginId, code, state}
+BB -> GW : POST /token\ncode + code_verifier + private_key_jwt
+GW --> BB : access token (single use, <= 300 s)
+BB -> GW : POST /number-verification/v2/verify
+GW --> BB : devicePhoneNumberVerified
+alt devicePhoneNumberVerified = false
+  BB --> SDK : {loginSuccess: false, reason: NUMBER_NOT_VERIFIED, next: OTP}
+else devicePhoneNumberVerified = true
+  BB -> GW : sim-swap/check (240 h)
+  GW --> BB : swapped true | false | unknown
+  alt swapped = true, or no answer
+    BB --> SDK : {loginSuccess: false, reason: SIM_SWAPPED | SIM_SWAP_UNKNOWN, next: OTP}
+  else swapped = false
+    BB -> Sess : issue session(phone)
+    Sess --> BB : session
+    BB --> SDK : {loginSuccess: true, session}
+  end
+end
+
+legend bottom
+  Only steps 3 and 8 touch the operator, and only as a redirect hop over cellular.
+  Everything else the app does goes to the bank backend.
+  As built: matches SilentLogin v1.
+endlegend
+@enduml

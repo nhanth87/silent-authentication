@@ -134,6 +134,23 @@ Lab configuration can be overridden with `-D…` or environment variables (e.g.
 | Diameter SWx (TS 29.273) | MAR/SAR | EAP-AKA vectors when the operator exposes SWx |
 | Diameter Gx/Sd | CCR binding probe | IP:port:ts → subscriber (resolver) |
 
+## Login flows (UML)
+
+PlantUML sources and rendered images live in [`docs/design/uml/`](docs/design/uml/README.md).
+In the target design the app talks to the bank backend only; the one exception is the
+cellular authorize hop of the network-based flow. Steps are numbered; solid arrows are
+requests, dashed arrows are answers. Each flow ends with `loginSuccess` true or false.
+
+| Flow | Diagram | Source |
+|---|---|---|
+| Overview of all flows and the answer to the app | [svg](docs/design/uml/img/01-components.svg) | [puml](docs/design/uml/01-components.puml) |
+| Network-based login (NV 2.1 authorization code, `prompt=none`); matches the SDK as built | [svg](docs/design/uml/img/01b-app-login-network-numbered.svg) | [puml](docs/design/uml/01b-app-login-network-numbered.puml) |
+| SIM-based login (TS.43 operator token, OpenID4VP); target design, the SDK as built differs | [svg](docs/design/uml/img/01c-app-login-sim-numbered.svg) | [puml](docs/design/uml/01c-app-login-sim-numbered.puml) |
+| Web QR login as a bank-side pairing; target design, the gateway's `/qr-session` as built differs | [svg](docs/design/uml/img/01d-qr-login-numbered.svg) | [puml](docs/design/uml/01d-qr-login-numbered.puml) |
+| Device SDK state machine (Android, iOS, Web) | [svg](docs/design/uml/img/04-device-sdk-state.svg) | [puml](docs/design/uml/04-device-sdk-state.puml) |
+
+![Network-based login](docs/design/uml/img/01b-app-login-network-numbered.svg)
+
 ## UE SDKs (device side)
 
 Four standalone artifacts post the session tuple to the SAS. Build output

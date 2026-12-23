@@ -1,0 +1,55 @@
+@startuml 01c-app-login-sim-numbered
+title SIM-based login (TS.43 operator token, CAMARA guide). Solid = request, dashed = answer
+skinparam shadowing false
+autonumber
+
+box "Phone (UE)" #E8F0FE
+  participant "Bank app\n+ UE SDK" as SDK
+  participant "Phone OS\n(Credential Manager,\nTelephony, SIM)" as OS
+end box
+box "Bank" #EAF7EA
+  participant "Bank backend" as BB
+  participant "Session service" as Sess
+end box
+box "Operator" #FFF4E0
+  participant "sas-camara\n(Aggregator + CSP auth)" as GW
+  participant "sas-ecs\n(TS.43 ECS)" as ECS
+end box
+
+SDK -> BB : request OpenID4VP payload (scope, lang)
+BB -> GW : POST /openid4vp/credentials\n{scope, lang, nonce}
+GW --> BB : credential_authorization_jwt\n(ephemeral enc key, consent text)
+BB --> SDK : openid4vpRequest
+SDK -> OS : CredentialManager.getCredential()
+OS -> ECS : EAP-AKA + AcquireTemporaryToken\n(SIM, done by the OS; user consent sheet)
+ECS --> OS : temp_token
+OS --> SDK : vp_token = SD-JWT\n(temp_token inside a JWE the app cannot read)
+SDK -> BB : send the SD-JWT
+BB -> GW : POST /token (JWT bearer)\nsub = vp_token:<SD-JWT>
+GW -> ECS : validate SD-JWT, decrypt JWE,\nredeem temp_token / GetPhoneNumber
+ECS --> GW : MSISDN bound to the token
+GW --> BB : access token
+BB -> GW : POST /number-verification/v2/verify
+GW --> BB : devicePhoneNumberVerified
+alt devicePhoneNumberVerified = false
+  BB --> SDK : {loginSuccess: false, reason: NUMBER_NOT_VERIFIED, next: OTP}
+else devicePhoneNumberVerified = true
+  BB -> GW : sim-swap/check (240 h)
+  GW --> BB : swapped true | false | unknown
+  alt swapped = true, or no answer
+    BB --> SDK : {loginSuccess: false, reason: SIM_SWAPPED | SIM_SWAP_UNKNOWN, next: OTP}
+  else swapped = false
+    BB -> Sess : issue session(phone)
+    Sess --> BB : session
+    BB --> SDK : {loginSuccess: true, session}
+  end
+end
+
+legend bottom
+  The app never talks to the operator and never reads the token.
+  Android only: iOS has no OS API for it (needs an operator App Clip).
+  NOT AS BUILT: the SDK's Ts43TokenSource calls sas-ecs /ts43 itself and the backend
+  sends sub=operatortoken:<tk>; there is no /openid4vp/credentials and no SD-JWT/JWE.
+  Lab variant, to be replaced by this flow.
+endlegend
+@enduml
